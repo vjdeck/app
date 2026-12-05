@@ -1,4 +1,5 @@
 import Combine
+import CoreGraphics
 import Foundation
 
 struct WebBrowserDetectedMedia: Equatable {
@@ -17,6 +18,7 @@ struct WebBrowserDetectedMedia: Equatable {
     let sourceCount: Int
     let activeIndex: Int
     let isCORSBlocked: Bool
+    var activeSourceID: Int = 0
 
     var resolutionLabel: String? {
         guard sourceWidth > 0, sourceHeight > 0 else { return nil }
@@ -43,7 +45,54 @@ struct WebBrowserDetectedMedia: Equatable {
             isAdPlaying: isAdPlaying,
             sourceCount: sourceCount,
             activeIndex: activeIndex,
-            isCORSBlocked: isCORSBlocked
+            isCORSBlocked: isCORSBlocked,
+            activeSourceID: activeSourceID
+        )
+    }
+}
+
+struct WebBrowserDetectedSourceItem: Identifiable, Equatable {
+    static let maxSources = 16
+    static let maxAtlasCols = 4
+    static let maxAtlasRows = 4
+    static let tilePixelWidth = 264
+    static let tilePixelHeight = 148
+
+    let id: Int
+    let index: Int
+    let tileIndex: Int
+    let atlasCols: Int
+    let atlasRows: Int
+    let sourceMode: WebBrowserSourceMode
+    let width: Int
+    let height: Int
+    let isActive: Bool
+    let isPlaying: Bool
+    let isMuted: Bool
+    let isAudible: Bool
+    let isPiP: Bool
+    let currentTime: Double
+    let duration: Double
+    let isLiveStream: Bool
+    let isCORSBlocked: Bool
+    let hasFrame: Bool
+
+    var resolutionLabel: String? {
+        guard width > 0, height > 0 else { return nil }
+        return "\(width)×\(height)"
+    }
+
+    var atlasUVRect: CGRect {
+        let cols = max(1, min(Self.maxAtlasCols, atlasCols))
+        let rows = max(1, min(Self.maxAtlasRows, atlasRows))
+        let clampedTile = max(0, min(tileIndex, cols * rows - 1))
+        let col = clampedTile % cols
+        let row = clampedTile / cols
+        return CGRect(
+            x: CGFloat(col) / CGFloat(cols),
+            y: CGFloat(row) / CGFloat(rows),
+            width: 1.0 / CGFloat(cols),
+            height: 1.0 / CGFloat(rows)
         )
     }
 }
@@ -96,6 +145,12 @@ final class WebBrowserTab: Identifiable, ObservableObject {
     @Published var estimatedProgress: Double = 0
     @Published var navigationError: String?
     @Published var detectedMedia: WebBrowserDetectedMedia?
+    @Published var detectedSources: [WebBrowserDetectedSourceItem] = []
+    /// Whether the multi-source hover preview atlas is currently open for this tab.
+    private(set) var isPreviewAtlasActive = false
+    /// Expected pixel size of the current preview atlas layout, so Metal never samples an atlas
+    /// painted for a different grid geometry.
+    private(set) var expectedPreviewAtlasPixelSize: CGSize = .zero
     /// The page is playing sound (unmuted media or WebAudio), as reported by the tracker script.
     var isAudible = false {
         didSet {
@@ -501,6 +556,46 @@ final class WebBrowserTab: Identifiable, ObservableObject {
 
     func cycleDetectedSource() {
         pageController?.evaluateJavaScript("window.__vjdeckSelectNextSource && window.__vjdeckSelectNextSource();")
+    }
+
+    func startDetectedSourcePreview(captureService: WebBrowserCaptureService? = nil) {
+        isPreviewAtlasActive = true
+        expectedPreviewAtlasPixelSize = .zero
+        (captureService ?? .shared).setPreviewAtlasActive(true, for: id)
+        pageController?.setPreviewAtlasAllowed(true)
+        pageController?.evaluateJavaScript(
+            "window.__vjdeckStartPreviewAtlas && window.__vjdeckStartPreviewAtlas();"
+        )
+    }
+
+    func stopDetectedSourcePreview(captureService: WebBrowserCaptureService? = nil) {
+        isPreviewAtlasActive = false
+        expectedPreviewAtlasPixelSize = .zero
+        if !detectedSources.isEmpty {
+            detectedSources = []
+        }
+        (captureService ?? .shared).setPreviewAtlasActive(false, for: id)
+        pageController?.setPreviewAtlasAllowed(false)
+        pageController?.evaluateJavaScript(
+            "window.__vjdeckStopPreviewAtlas && window.__vjdeckStopPreviewAtlas();"
+        )
+    }
+
+    func updateExpectedPreviewAtlasPixelSize(_ size: CGSize) {
+        expectedPreviewAtlasPixelSize = size
+    }
+
+    func requestDetectedSourceSnapshots() {
+        guard isPreviewAtlasActive else { return }
+        pageController?.evaluateJavaScript(
+            "window.__vjdeckCaptureSourceSnapshots && window.__vjdeckCaptureSourceSnapshots();"
+        )
+    }
+
+    func selectDetectedSource(id: Int) {
+        pageController?.evaluateJavaScript(
+            "window.__vjdeckSelectSource && window.__vjdeckSelectSource(\(id));"
+        )
     }
 
     func pauseAllMedia() {

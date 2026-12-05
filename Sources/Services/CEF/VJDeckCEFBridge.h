@@ -27,6 +27,9 @@ didUpdateLoading:(BOOL)isLoading
 /// shared texture, used past the callback on purpose (see OnAcceleratedPaint in the bridge).
 /// Implementations must tolerate being called off the main thread.
 - (void)cefTab:(NSUUID *)tabID didReceiveZeroCopyIOSurface:(IOSurfaceRef)surface;
+/// Delivered synchronously from CEF `OnAcceleratedPaint` for the on-demand multi-source preview
+/// atlas popup (`__vjdeck_preview_atlas`).
+- (void)cefTab:(NSUUID *)tabID didReceivePreviewAtlasIOSurface:(IOSurfaceRef)surface;
 @end
 
 typedef NS_OPTIONS(NSUInteger, VJDeckCEFBrowsingData) {
@@ -71,6 +74,8 @@ typedef NS_OPTIONS(NSUInteger, VJDeckCEFBrowsingData) {
 - (void)evaluateJavaScript:(NSString *)script;
 - (void)setAudioMuted:(BOOL)muted;
 - (void)updateMirrorWidth:(NSInteger)width height:(NSInteger)height;
+- (void)updatePreviewAtlasWidth:(NSInteger)width height:(NSInteger)height;
+- (void)setPreviewAtlasAllowed:(BOOL)allowed;
 /// Gives keyboard focus to the web page (no-op until the browser view exists).
 - (void)focusPage;
 - (void)close;

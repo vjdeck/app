@@ -12,7 +12,14 @@ protocol WebBrowserPageController: AnyObject {
     func evaluateJavaScript(_ script: String)
     func setAudioMuted(_ muted: Bool)
     func updateMirrorSize(width: Int, height: Int)
+    func updatePreviewAtlasSize(width: Int, height: Int)
+    func setPreviewAtlasAllowed(_ allowed: Bool)
     func close()
+}
+
+extension WebBrowserPageController {
+    func updatePreviewAtlasSize(width: Int, height: Int) {}
+    func setPreviewAtlasAllowed(_ allowed: Bool) {}
 }
 
 /// Manages multiple tabs in the Web Browser window, per-tab Chromium navigation,
@@ -250,11 +257,16 @@ final class WebBrowserViewModel: ObservableObject {
     func beginSpeedNudge(_ rate: Double) { selectedTab.beginSpeedNudge(rate) }
     func endSpeedNudge() { selectedTab.endSpeedNudge() }
     func cycleDetectedSource() { selectedTab.cycleDetectedSource() }
+    func requestDetectedSourceSnapshots() { selectedTab.requestDetectedSourceSnapshots() }
+    func selectDetectedSource(id: Int) {
+        selectedTab.selectDetectedSource(id: id)
+    }
 
     func setSelectedTabSourceMode(_ mode: WebBrowserSourceMode) {
         let tab = selectedTab
         if tab.sourceMode != mode {
             tab.sourceMode = mode
+            tab.stopDetectedSourcePreview(captureService: captureService)
             tab.applySourceMode()
         }
     }
@@ -361,6 +373,7 @@ final class WebBrowserViewModel: ObservableObject {
         guard let tab = tabs.first(where: { $0.id == tabID }) else { return }
         tab.navigationError = nil
         tab.detectedMedia = nil
+        tab.stopDetectedSourcePreview(captureService: captureService)
         tab.clearAudioIndicator()
         tab.isEditingText = false
         tab.resetCueState()
@@ -383,6 +396,10 @@ final class WebBrowserViewModel: ObservableObject {
     func handleTrackerMessage(_ body: Any, for tabID: UUID) {
         guard let tab = tabs.first(where: { $0.id == tabID }),
               let dict = body as? [String: Any] else { return }
+        if (dict["type"] as? String) == "sourceSnapshots" {
+            handleSourceSnapshotsMessage(dict, for: tab)
+            return
+        }
         let found = (dict["found"] as? Bool) ?? false
         let corsBlocked = (dict["corsBlocked"] as? Bool) ?? false
         tab.isAudibleIfUnmuted = (dict["audibleIfUnmuted"] as? Bool) ?? false
@@ -392,6 +409,9 @@ final class WebBrowserViewModel: ObservableObject {
         guard found else {
             if tab.detectedMedia != nil {
                 tab.detectedMedia = nil
+            }
+            if tab.isPreviewAtlasActive || !tab.detectedSources.isEmpty {
+                tab.stopDetectedSourcePreview(captureService: captureService)
             }
             if tab.shouldNotifyCaptureService(width: 0, height: 0, hasSource: false, corsBlocked: false) {
                 captureService.updateExpectedSource(for: tabID, width: 0, height: 0, hasSource: false, corsBlocked: false)
@@ -429,11 +449,15 @@ final class WebBrowserViewModel: ObservableObject {
             isAdPlaying: mode == .video && isAdPlaying,
             sourceCount: max(1, (dict["count"] as? NSNumber)?.intValue ?? 1),
             activeIndex: max(0, (dict["activeIndex"] as? NSNumber)?.intValue ?? 0),
-            isCORSBlocked: corsBlocked
+            isCORSBlocked: corsBlocked,
+            activeSourceID: max(0, (dict["activeSourceId"] as? NSNumber)?.intValue ?? 0)
         )
 
         if tab.detectedMedia != info {
             tab.detectedMedia = info
+        }
+        if info.sourceCount <= 1 && (tab.isPreviewAtlasActive || !tab.detectedSources.isEmpty) {
+            tab.stopDetectedSourcePreview(captureService: captureService)
         }
         if mode == .video {
             if tab.shouldAcceptTelemetryVolume(nowNs: nowNs) {
@@ -464,6 +488,87 @@ final class WebBrowserViewModel: ObservableObject {
                 hasSource: hasSource,
                 corsBlocked: corsBlocked
             )
+        }
+    }
+
+    private func handleSourceSnapshotsMessage(_ dict: [String: Any], for tab: WebBrowserTab) {
+        guard tab.isPreviewAtlasActive else { return }
+
+        let modeStr = (dict["mode"] as? String) ?? tab.sourceMode.rawValue
+        let mode = WebBrowserSourceMode(rawValue: modeStr) ?? tab.sourceMode
+        guard mode == tab.sourceMode else { return }
+
+        guard let rawCols = (dict["atlasCols"] as? NSNumber)?.intValue,
+              let rawRows = (dict["atlasRows"] as? NSNumber)?.intValue,
+              (1...WebBrowserDetectedSourceItem.maxAtlasCols).contains(rawCols),
+              (1...WebBrowserDetectedSourceItem.maxAtlasRows).contains(rawRows),
+              let rawItems = dict["items"] as? [[String: Any]] else {
+            return
+        }
+
+        let maxSlots = min(WebBrowserDetectedSourceItem.maxSources, rawCols * rawRows)
+        guard rawItems.count <= maxSlots else { return }
+
+        var seenIDs = Set<Int>()
+        var seenTiles = Set<Int>()
+        var parsed: [WebBrowserDetectedSourceItem] = []
+        parsed.reserveCapacity(rawItems.count)
+
+        for item in rawItems {
+            guard let id = (item["id"] as? NSNumber)?.intValue, id > 0,
+                  seenIDs.insert(id).inserted,
+                  let index = (item["index"] as? NSNumber)?.intValue, index >= 0,
+                  let tileIndex = (item["tileIndex"] as? NSNumber)?.intValue,
+                  (0..<maxSlots).contains(tileIndex),
+                  seenTiles.insert(tileIndex).inserted else {
+                return
+            }
+            let width = max(0, (item["width"] as? NSNumber)?.intValue ?? 0)
+            let height = max(0, (item["height"] as? NSNumber)?.intValue ?? 0)
+            let isActive = (item["isActive"] as? Bool) ?? false
+            let isPlaying = (item["isPlaying"] as? Bool) ?? false
+            let isMuted = (item["isMuted"] as? Bool) ?? false
+            let isAudible = (item["isAudible"] as? Bool) ?? false
+            let isPiP = (item["isPiP"] as? Bool) ?? false
+            let currentTime = max(0, (item["currentTime"] as? NSNumber)?.doubleValue ?? 0)
+            let duration = max(0, (item["duration"] as? NSNumber)?.doubleValue ?? 0)
+            let isLive = (item["isLive"] as? Bool) ?? (duration <= 0)
+            let corsBlocked = (item["corsBlocked"] as? Bool) ?? false
+            let hasFrame = (item["hasFrame"] as? Bool) ?? false
+
+            parsed.append(WebBrowserDetectedSourceItem(
+                id: id,
+                index: index,
+                tileIndex: tileIndex,
+                atlasCols: rawCols,
+                atlasRows: rawRows,
+                sourceMode: mode,
+                width: width,
+                height: height,
+                isActive: isActive,
+                isPlaying: isPlaying,
+                isMuted: isMuted,
+                isAudible: isAudible,
+                isPiP: isPiP,
+                currentTime: currentTime,
+                duration: duration,
+                isLiveStream: isLive,
+                isCORSBlocked: corsBlocked,
+                hasFrame: hasFrame
+            ))
+        }
+
+        // Derive atlas pixel dimensions natively from validated grid bounds (never trust page sizes).
+        let derivedWidth = rawCols * WebBrowserDetectedSourceItem.tilePixelWidth
+        let derivedHeight = rawRows * WebBrowserDetectedSourceItem.tilePixelHeight
+        let nextSize = CGSize(width: derivedWidth, height: derivedHeight)
+        if tab.expectedPreviewAtlasPixelSize != nextSize {
+            tab.updateExpectedPreviewAtlasPixelSize(nextSize)
+            tab.pageController?.updatePreviewAtlasSize(width: derivedWidth, height: derivedHeight)
+        }
+
+        if tab.detectedSources != parsed {
+            tab.detectedSources = parsed
         }
     }
 

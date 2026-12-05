@@ -1062,6 +1062,262 @@ final class WebBrowserDeckTests: XCTestCase {
         XCTAssertEqual(harness.lastBlittedID, "pip")
     }
 
+    func testTrackerCapturesSourceSnapshotsAndSelectsByStableID() throws {
+        let harness = try TrackerScriptHarness()
+
+        harness.eval("""
+            const mainVideo = __makeVideo('main', { rectW: 1280, rectH: 720, muted: false, paused: false });
+            const taintedVideo = __makeVideo('tainted', { rectW: 640, rectH: 360, muted: true, paused: false });
+            taintedVideo.__tainted = true;
+            const secondVideo = __makeVideo('second', { rectW: 640, rectH: 360, muted: true, paused: true });
+            __setVideos([mainVideo, taintedVideo, secondVideo]);
+            window.__vjdeckForceReport();
+            window.__vjdeckStartPreviewAtlas();
+        """)
+
+        let snapshot = try XCTUnwrap(harness.lastSnapshotPayload)
+        XCTAssertEqual(snapshot["type"] as? String, "sourceSnapshots")
+        XCTAssertEqual(snapshot["mode"] as? String, "video")
+        XCTAssertEqual((snapshot["count"] as? NSNumber)?.intValue, 3)
+        XCTAssertEqual((snapshot["atlasCols"] as? NSNumber)?.intValue, 3)
+        XCTAssertEqual((snapshot["atlasRows"] as? NSNumber)?.intValue, 1)
+
+        let items = try XCTUnwrap(snapshot["items"] as? [[String: Any]])
+        XCTAssertEqual(items.count, 3)
+        XCTAssertEqual(items[0]["isActive"] as? Bool, true)
+        XCTAssertEqual(items[0]["hasFrame"] as? Bool, true)
+        XCTAssertEqual(items[0]["corsBlocked"] as? Bool, false)
+
+        // Tainted video reports corsBlocked without breaking WebGL2 blits for the next candidate.
+        XCTAssertEqual(items[1]["corsBlocked"] as? Bool, true)
+        XCTAssertEqual(items[1]["hasFrame"] as? Bool, false)
+
+        XCTAssertEqual(items[2]["corsBlocked"] as? Bool, false)
+        XCTAssertEqual(items[2]["hasFrame"] as? Bool, true)
+
+        let secondID = try XCTUnwrap((items[2]["id"] as? NSNumber)?.intValue)
+        harness.eval("""
+            window.__vjdeckSelectSource(\(secondID));
+            window.__vjdeckCaptureSourceSnapshots();
+        """)
+        XCTAssertEqual(harness.lastBlittedID, "second")
+
+        let updatedItems = try XCTUnwrap(harness.lastSnapshotPayload?["items"] as? [[String: Any]])
+        let selected = try XCTUnwrap(updatedItems.first { ($0["id"] as? NSNumber)?.intValue == secondID })
+        XCTAssertEqual(selected["isActive"] as? Bool, true)
+        XCTAssertEqual((harness.lastPayload?["activeIndex"] as? NSNumber)?.intValue, 2)
+
+        // Stopping preview closes the popup and ignores late one-shot snapshot requests.
+        harness.eval("window.__vjdeckStopPreviewAtlas();")
+        XCTAssertEqual(harness.evalBool("__lastAtlasWindow.closed"), true)
+    }
+
+    func testTrackerStaleSelectionDoesNotSwitchToAnotherSource() throws {
+        let harness = try TrackerScriptHarness()
+
+        harness.eval("""
+            const a = __makeVideo('a', { rectW: 1280, rectH: 720, muted: false, paused: false });
+            const b = __makeVideo('b', { rectW: 640, rectH: 360, muted: true, paused: false });
+            const c = __makeVideo('c', { rectW: 640, rectH: 360, muted: true, paused: true });
+            __setVideos([a, b, c]);
+            window.__vjdeckForceReport();
+            window.__vjdeckStartPreviewAtlas();
+        """)
+        XCTAssertEqual(harness.lastBlittedID, "a")
+
+        let items = try XCTUnwrap(harness.lastSnapshotPayload?["items"] as? [[String: Any]])
+        let bID = try XCTUnwrap((items[1]["id"] as? NSNumber)?.intValue)
+
+        // B disappears before the user clicks B's stale card; C moves into index 1.
+        harness.eval("""
+            __setVideos([a, c]);
+            window.__vjdeckSelectSource(\(bID));
+        """)
+        // Live Deck must stay on A (never jump to C), and picker snapshot refreshes to 2 sources.
+        XCTAssertEqual(harness.lastBlittedID, "a")
+        XCTAssertEqual((harness.lastSnapshotPayload?["count"] as? NSNumber)?.intValue, 2)
+    }
+
+    func testTrackerSkipsFailedWebGLUploadAndKeeps17thActiveSourceVisible() throws {
+        let harness = try TrackerScriptHarness()
+
+        // Non-throwing WebGL upload error must not draw previous tile's pixels or mark hasFrame.
+        harness.eval("""
+            const ok = __makeVideo('ok', { rectW: 1280, rectH: 720, muted: false, paused: false });
+            const glErr = __makeVideo('glErr', { rectW: 640, rectH: 360, muted: true, paused: false });
+            glErr.__glError = 1281; // GL_INVALID_VALUE
+            __setVideos([ok, glErr]);
+            window.__vjdeckForceReport();
+            window.__vjdeckStartPreviewAtlas();
+        """)
+        let glItems = try XCTUnwrap(harness.lastSnapshotPayload?["items"] as? [[String: Any]])
+        XCTAssertEqual(glItems[0]["hasFrame"] as? Bool, true)
+        XCTAssertEqual(glItems[1]["hasFrame"] as? Bool, false)
+        XCTAssertEqual(glItems[1]["corsBlocked"] as? Bool, false)
+        XCTAssertEqual(harness.evalDouble("__atlasDrawCount"), 1, accuracy: 0.001)
+
+        // With 17 candidates and #17 active, the 16-card preview atlas still includes #17.
+        harness.eval("""
+            window.__vjdeckStopPreviewAtlas();
+            const many = [];
+            for (let i = 0; i < 17; i++) {
+              many.push(__makeVideo('v' + i, { rectW: 640, rectH: 360, muted: true, paused: i !== 16 }));
+            }
+            // All playing so rank order is deterministic, then pin the 17th element via cycling/selection.
+            for (let i = 0; i < 17; i++) many[i].paused = false;
+            __setVideos(many);
+            window.__vjdeckForceReport();
+            for (let i = 0; i < 16; i++) window.__vjdeckSelectNextSource();
+            window.__vjdeckStartPreviewAtlas();
+        """)
+        XCTAssertEqual(harness.lastBlittedID, "v16")
+        let manyItems = try XCTUnwrap(harness.lastSnapshotPayload?["items"] as? [[String: Any]])
+        XCTAssertEqual(manyItems.count, 16)
+        let activeInAtlas = manyItems.first { ($0["isActive"] as? Bool) == true }
+        XCTAssertNotNil(activeInAtlas)
+        XCTAssertEqual((activeInAtlas?["index"] as? NSNumber)?.intValue, 16)
+    }
+
+    @MainActor
+    func testViewModelValidatesSourceSnapshotsAndGatesPreviewAtlasLifecycle() throws {
+        let capture = WebBrowserCaptureService.shared
+        defer { capture.setStateForTesting(isAvailable: false, pixelBuffer: nil) }
+
+        let vm = WebBrowserViewModel(captureService: capture)
+        let tab = vm.selectedTab
+        let recorder = RecordingPageController()
+        vm.attachPageController(recorder, for: tab.id)
+
+        // Snapshots and paints are ignored before preview starts.
+        capture.activate()
+        let surface = try makeTestIOSurface(width: 528, height: 148, bgra: (40, 80, 120, 255))
+        capture.deliverPreviewAtlasIOSurface(surface, for: tab.id)
+        XCTAssertNil(WebBrowserSharedFrameStore.shared.copyLatestPreviewAtlasPixelBuffer(for: tab.id))
+
+        tab.startDetectedSourcePreview(captureService: capture)
+        tab.requestDetectedSourceSnapshots()
+        tab.selectDetectedSource(id: 42)
+        XCTAssertEqual(recorder.previewAtlasAllowedHistory, [true])
+        XCTAssertTrue(recorder.scripts.contains { $0.contains("__vjdeckStartPreviewAtlas") })
+        XCTAssertTrue(recorder.scripts.contains { $0.contains("__vjdeckCaptureSourceSnapshots") })
+        XCTAssertTrue(recorder.scripts.contains { $0.contains("__vjdeckSelectSource(42)") })
+
+        // Reject hostile/overflowing atlas dimensions, duplicate IDs, and out-of-range tiles.
+        vm.handleTrackerMessage([
+            "type": "sourceSnapshots",
+            "mode": "video",
+            "atlasCols": Int.max,
+            "atlasRows": Int.max,
+            "items": [],
+        ], for: tab.id)
+        XCTAssertTrue(tab.detectedSources.isEmpty)
+        XCTAssertNil(recorder.lastPreviewAtlasSize)
+
+        vm.handleTrackerMessage([
+            "type": "sourceSnapshots",
+            "mode": "video",
+            "atlasCols": 2,
+            "atlasRows": 1,
+            "items": [
+                ["id": 10, "index": 0, "tileIndex": 0, "width": 1920, "height": 1080],
+                ["id": 10, "index": 1, "tileIndex": 1, "width": 1280, "height": 720],
+            ],
+        ], for: tab.id)
+        XCTAssertTrue(tab.detectedSources.isEmpty)
+
+        // Direct UV calculation never traps even if constructed with out-of-range geometry.
+        let extremeItem = WebBrowserDetectedSourceItem(
+            id: 1, index: 0, tileIndex: 999, atlasCols: Int.max, atlasRows: Int.max,
+            sourceMode: .video, width: 100, height: 100, isActive: false, isPlaying: false,
+            isMuted: false, isAudible: false, isPiP: false, currentTime: 0, duration: 0,
+            isLiveStream: true, isCORSBlocked: false, hasFrame: false
+        )
+        XCTAssertEqual(extremeItem.atlasUVRect.width, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(extremeItem.atlasUVRect.height, 0.25, accuracy: 0.0001)
+
+        // Valid snapshot derives pixel size natively (ignoring hostile atlasWidth/atlasHeight).
+        vm.handleTrackerMessage([
+            "type": "sourceSnapshots",
+            "mode": "video",
+            "count": 2,
+            "activeIndex": 0,
+            "atlasCols": 2,
+            "atlasRows": 1,
+            "atlasWidth": 999999,
+            "atlasHeight": 999999,
+            "items": [
+                [
+                    "id": 10,
+                    "index": 0,
+                    "tileIndex": 0,
+                    "mode": "video",
+                    "width": 1920,
+                    "height": 1080,
+                    "isActive": true,
+                    "isPlaying": true,
+                    "isMuted": false,
+                    "isAudible": true,
+                    "isPiP": false,
+                    "currentTime": 12.0,
+                    "duration": 90.0,
+                    "isLive": false,
+                    "corsBlocked": false,
+                    "hasFrame": true,
+                ],
+                [
+                    "id": 20,
+                    "index": 1,
+                    "tileIndex": 1,
+                    "mode": "video",
+                    "width": 1280,
+                    "height": 720,
+                    "isActive": false,
+                    "isPlaying": true,
+                    "isMuted": true,
+                    "isAudible": false,
+                    "isPiP": false,
+                    "currentTime": 0.0,
+                    "duration": 0.0,
+                    "isLive": true,
+                    "corsBlocked": false,
+                    "hasFrame": true,
+                ],
+            ],
+        ], for: tab.id)
+
+        XCTAssertEqual(recorder.lastPreviewAtlasSize?.width, 528)
+        XCTAssertEqual(recorder.lastPreviewAtlasSize?.height, 148)
+        XCTAssertEqual(tab.detectedSources.count, 2)
+        XCTAssertEqual(tab.detectedSources[0].atlasUVRect, CGRect(x: 0.0, y: 0.0, width: 0.5, height: 1.0))
+        XCTAssertEqual(tab.detectedSources[1].atlasUVRect, CGRect(x: 0.5, y: 0.0, width: 0.5, height: 1.0))
+
+        // Preview atlas IOSurface is copied into an owned CVPixelBuffer independent of the source surface.
+        capture.deliverPreviewAtlasIOSurface(surface, for: tab.id)
+        let copied = try XCTUnwrap(WebBrowserSharedFrameStore.shared.copyLatestPreviewAtlasPixelBuffer(for: tab.id))
+        let copiedSurface = try XCTUnwrap(CVPixelBufferGetIOSurface(copied)?.takeUnretainedValue())
+        XCTAssertNotEqual(IOSurfaceGetID(copiedSurface), IOSurfaceGetID(surface))
+
+        // Mutating the source surface after delivery must not alter the owned preview atlas copy.
+        IOSurfaceLock(surface, [], nil)
+        let srcBase = IOSurfaceGetBaseAddress(surface).assumingMemoryBound(to: UInt8.self)
+        srcBase[0] = 250; srcBase[1] = 250; srcBase[2] = 250; srcBase[3] = 255
+        IOSurfaceUnlock(surface, [], nil)
+
+        CVPixelBufferLockBaseAddress(copied, .readOnly)
+        let dstBase = try XCTUnwrap(CVPixelBufferGetBaseAddress(copied)).assumingMemoryBound(to: UInt8.self)
+        XCTAssertEqual([dstBase[0], dstBase[1], dstBase[2], dstBase[3]], [40, 80, 120, 255])
+        CVPixelBufferUnlockBaseAddress(copied, .readOnly)
+
+        // Stopping preview closes the atlas, clears metadata & buffer, and rejects late paints.
+        tab.stopDetectedSourcePreview(captureService: capture)
+        XCTAssertEqual(recorder.previewAtlasAllowedHistory, [true, false])
+        XCTAssertTrue(tab.detectedSources.isEmpty)
+        XCTAssertNil(WebBrowserSharedFrameStore.shared.copyLatestPreviewAtlasPixelBuffer(for: tab.id))
+
+        capture.deliverPreviewAtlasIOSurface(surface, for: tab.id)
+        XCTAssertNil(WebBrowserSharedFrameStore.shared.copyLatestPreviewAtlasPixelBuffer(for: tab.id))
+    }
+
     // MARK: - Helpers
 
     private func makeTestIOSurface(
@@ -1098,6 +1354,8 @@ final class WebBrowserDeckTests: XCTestCase {
 
 private final class RecordingPageController: WebBrowserPageController {
     var scripts: [String] = []
+    var lastPreviewAtlasSize: (width: Int, height: Int)?
+    var previewAtlasAllowedHistory: [Bool] = []
 
     func loadURLString(_ urlString: String) {}
     func goBack() {}
@@ -1107,6 +1365,8 @@ private final class RecordingPageController: WebBrowserPageController {
     func evaluateJavaScript(_ script: String) { scripts.append(script) }
     func setAudioMuted(_ muted: Bool) {}
     func updateMirrorSize(width: Int, height: Int) {}
+    func updatePreviewAtlasSize(width: Int, height: Int) { lastPreviewAtlasSize = (width, height) }
+    func setPreviewAtlasAllowed(_ allowed: Bool) { previewAtlasAllowedHistory.append(allowed) }
     func close() {}
 }
 
@@ -1116,6 +1376,7 @@ private final class TrackerScriptHarness {
     let context: JSContext
     private(set) var lastBlittedID: String?
     private(set) var lastPayload: [String: Any]?
+    private(set) var lastSnapshotPayload: [String: Any]?
 
     init() throws {
         let ctx = try XCTUnwrap(JSContext())
@@ -1134,7 +1395,11 @@ private final class TrackerScriptHarness {
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return
             }
-            self?.lastPayload = json
+            if (json["type"] as? String) == "sourceSnapshots" {
+                self?.lastSnapshotPayload = json
+            } else {
+                self?.lastPayload = json
+            }
         }
         ctx.setObject(onBlit, forKeyedSubscript: "__swiftOnBlit" as NSString)
         ctx.setObject(onMessage, forKeyedSubscript: "__swiftOnMessage" as NSString)
@@ -1180,6 +1445,35 @@ private final class TrackerScriptHarness {
               querySelectorAll: function(sel) {
                 if (sel === 'VIDEO, iframe' || sel === 'video, audio') return __videos.slice();
                 return [];
+              },
+              createElement: function(tag) {
+                if (String(tag).toLowerCase() === 'canvas') {
+                  var c = {
+                    width: 0,
+                    height: 0,
+                    __tainted: false,
+                    __lastDrawnId: '',
+                    getContext: function(kind) {
+                      if (kind !== '2d') return null;
+                      return {
+                        drawImage: function(el) {
+                          c.__lastDrawnId = el.__id || '';
+                          if (el.__tainted) c.__tainted = true;
+                        }
+                      };
+                    },
+                    toDataURL: function() {
+                      if (c.__tainted) {
+                        var err = new Error('Tainted canvases may not be exported.');
+                        err.name = 'SecurityError';
+                        throw err;
+                      }
+                      return 'data:image/jpeg;base64,ZmFrZQ==';
+                    }
+                  };
+                  return c;
+                }
+                return {};
               }
             };
 
@@ -1262,7 +1556,12 @@ private final class TrackerScriptHarness {
               for (var j = 0; j < __videos.length; j++) __videos[j].isConnected = true;
             }
 
-            window.open = function() {
+            var __lastAtlasWindow = null;
+            var __atlasDrawCount = 0;
+            window.open = function(_url, name) {
+              var isAtlas = name === '__vjdeck_preview_atlas';
+              if (isAtlas) __atlasDrawCount = 0;
+              var pendingGLError = 0;
               var canvas = {
                 width: 2,
                 height: 2,
@@ -1274,36 +1573,58 @@ private final class TrackerScriptHarness {
                     TEXTURE_MIN_FILTER: 4, TEXTURE_MAG_FILTER: 5, LINEAR: 6,
                     TEXTURE_WRAP_S: 7, TEXTURE_WRAP_T: 8, CLAMP_TO_EDGE: 9,
                     UNPACK_PREMULTIPLY_ALPHA_WEBGL: 10, RGBA: 11, UNSIGNED_BYTE: 12,
-                    TRIANGLE_STRIP: 13,
+                    TRIANGLE_STRIP: 13, COLOR_BUFFER_BIT: 16384,
+                    COMPILE_STATUS: 14, LINK_STATUS: 15, MAX_TEXTURE_SIZE: 16, NO_ERROR: 0,
                     get drawingBufferWidth() { return canvas.width; },
                     get drawingBufferHeight() { return canvas.height; },
                     isContextLost: function() { return false; },
                     createShader: function() { return {}; },
                     shaderSource: function() {},
                     compileShader: function() {},
+                    getShaderParameter: function() { return true; },
                     createProgram: function() { return {}; },
                     attachShader: function() {},
                     linkProgram: function() {},
+                    getProgramParameter: function() { return true; },
+                    getParameter: function(p) { return p === 16 ? 4096 : 0; },
+                    getError: function() { var e = pendingGLError; pendingGLError = 0; return e; },
                     createTexture: function() { return {}; },
                     bindTexture: function() {},
                     texParameteri: function() {},
                     pixelStorei: function() {},
                     viewport: function() {},
+                    clearColor: function() {},
+                    clear: function() {},
                     useProgram: function() {},
-                    texImage2D: function(_t, _l, _i, _f, _ty, el) { __swiftOnBlit(el.__id || ''); },
-                    drawArrays: function() {}
+                    texImage2D: function(_t, _l, _i, _f, _ty, el) {
+                      if (el && el.__tainted) {
+                        var err = new Error('Tainted source');
+                        err.name = 'SecurityError';
+                        throw err;
+                      }
+                      if (el && el.__glError) {
+                        pendingGLError = el.__glError;
+                        return;
+                      }
+                      if (!isAtlas) __swiftOnBlit(el.__id || '');
+                    },
+                    drawArrays: function() {
+                      if (isAtlas) __atlasDrawCount++;
+                    }
                   };
                 }
               };
-              return {
+              var win = {
                 closed: false,
-                close: function() {},
+                close: function() { this.closed = true; },
                 document: {
                   documentElement: { style: {} },
                   body: { style: {}, appendChild: function() {} },
                   createElement: function() { return canvas; }
                 }
               };
+              if (isAtlas) __lastAtlasWindow = win;
+              return win;
             };
         """)
         if let jsError {

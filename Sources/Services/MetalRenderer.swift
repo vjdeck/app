@@ -53,6 +53,7 @@ final class MetalRenderer {
     let commandQueue: MTLCommandQueue
     private let bgraPipelineState: MTLRenderPipelineState
     private let yuvPipelineState: MTLRenderPipelineState
+    private let atlasTilePipelineState: MTLRenderPipelineState
     private var textureCache: CVMetalTextureCache?
     /// Offscreen BGRA texture for YUV→RGB conversion (reused, resized as needed)
     private var offscreenTexture: MTLTexture?
@@ -75,6 +76,7 @@ final class MetalRenderer {
 
         guard let library = device.makeDefaultLibrary(),
               let vertexFunction = library.makeFunction(name: "videoQuadVertex"),
+              let atlasTileVertex = library.makeFunction(name: "atlasTileVertex"),
               let bgraFragment = library.makeFunction(name: "videoQuadFragment"),
               let yuvFragment = library.makeFunction(name: "yuvToRGBFragment") else {
             return nil
@@ -92,9 +94,16 @@ final class MetalRenderer {
         yuvDesc.fragmentFunction = yuvFragment
         yuvDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
 
+        // Atlas tile pipeline (browser multi-source preview atlas)
+        let atlasDesc = MTLRenderPipelineDescriptor()
+        atlasDesc.vertexFunction = atlasTileVertex
+        atlasDesc.fragmentFunction = bgraFragment
+        atlasDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+
         do {
             self.bgraPipelineState = try device.makeRenderPipelineState(descriptor: bgraDesc)
             self.yuvPipelineState = try device.makeRenderPipelineState(descriptor: yuvDesc)
+            self.atlasTilePipelineState = try device.makeRenderPipelineState(descriptor: atlasDesc)
         } catch {
             print("Failed to create pipeline state: \(error)")
             return nil
@@ -556,6 +565,31 @@ final class MetalRenderer {
 
         commandBuffer.present(drawable)
         return (commandBuffer, offscreen)
+    }
+
+    func renderTile(
+        texture: MTLTexture,
+        uvRect: CGRect,
+        toDrawable drawable: CAMetalDrawable
+    ) {
+        guard let commandBuffer = commandQueue.makeCommandBuffer() else { return }
+        let rpd = Self.renderPassDescriptor(for: drawable)
+        guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return }
+
+        var uniforms = SIMD4<Float>(
+            Float(uvRect.origin.x),
+            Float(uvRect.origin.y),
+            Float(uvRect.size.width),
+            Float(uvRect.size.height)
+        )
+        encoder.setRenderPipelineState(atlasTilePipelineState)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<SIMD4<Float>>.size, index: 0)
+        encoder.setFragmentTexture(texture, index: 0)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+        encoder.endEncoding()
+
+        commandBuffer.present(drawable)
+        commandBuffer.commit()
     }
 
     func flushTextureCache() {

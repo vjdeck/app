@@ -54,6 +54,28 @@ fragment float4 videoQuadFragment(VertexOut in [[stage_in]],
     return videoTexture.sample(textureSampler, in.texCoord);
 }
 
+struct AtlasTileUniforms {
+    // xy: top-left UV origin, zw: UV width and height for this tile
+    float4 uvRect;
+};
+
+vertex VertexOut atlasTileVertex(uint vertexID [[vertex_id]],
+                                 constant AtlasTileUniforms &uniforms [[buffer(0)]]) {
+    float2 positions[6] = {
+        float2(-1, -1), float2( 1, -1), float2(-1,  1),
+        float2(-1,  1), float2( 1, -1), float2( 1,  1)
+    };
+    float2 unitUVs[6] = {
+        float2(0, 1), float2(1, 1), float2(0, 0),
+        float2(0, 0), float2(1, 1), float2(1, 0)
+    };
+
+    VertexOut out;
+    out.position = float4(positions[vertexID], 0.0, 1.0);
+    out.texCoord = uniforms.uvRect.xy + unitUVs[vertexID] * uniforms.uvRect.zw;
+    return out;
+}
+
 // YUV to RGB conversion for FFmpeg frames (BT.709)
 fragment float4 yuvToRGBFragment(VertexOut in [[stage_in]],
                                   texture2d<float> yTexture [[texture(0)]],

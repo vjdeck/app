@@ -8,6 +8,10 @@ extension VJDeckCEFTabController: WebBrowserPageController {
     func updateMirrorSize(width: Int, height: Int) {
         updateMirrorWidth(width, height: height)
     }
+
+    func updatePreviewAtlasSize(width: Int, height: Int) {
+        updatePreviewAtlasWidth(width, height: height)
+    }
 }
 
 private final class TabContainerView: NSView {
@@ -285,6 +289,21 @@ struct WebBrowserTabHostView: NSViewRepresentable {
             } else {
                 Task { @MainActor in
                     WebBrowserCaptureService.shared.deliverExternalIOSurface(surface, for: tabID)
+                }
+            }
+        }
+
+        func cefTab(_ tabID: UUID, didReceivePreviewAtlasIOSurface surface: IOSurfaceRef) {
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    WebBrowserCaptureService.shared.deliverPreviewAtlasIOSurface(surface, for: tabID)
+                }
+            } else {
+                // Copy synchronously before CEF's OnAcceleratedPaint callback returns so the
+                // borrowed IOSurface is never read after Chromium may recycle it.
+                guard let owned = WebBrowserIOSurfaceExtractor.copyToOwnedPixelBuffer(surface) else { return }
+                Task { @MainActor in
+                    WebBrowserCaptureService.shared.deliverOwnedPreviewAtlasPixelBuffer(owned, for: tabID)
                 }
             }
         }

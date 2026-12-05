@@ -30,6 +30,7 @@ final class WebBrowserSharedFrameStore: @unchecked Sendable {
 
     private let lock = NSLock()
     private var framesByTabID: [UUID: CVPixelBuffer] = [:]
+    private var previewAtlasByTabID: [UUID: CVPixelBuffer] = [:]
     private var primaryTabID: UUID?
     private var fallbackBuffer: CVPixelBuffer?
 
@@ -55,9 +56,26 @@ final class WebBrowserSharedFrameStore: @unchecked Sendable {
         lock.unlock()
     }
 
+    func storePreviewAtlas(_ buffer: CVPixelBuffer?, for tabID: UUID) {
+        lock.lock()
+        if let buffer {
+            previewAtlasByTabID[tabID] = buffer
+        } else {
+            previewAtlasByTabID.removeValue(forKey: tabID)
+        }
+        lock.unlock()
+    }
+
+    func copyLatestPreviewAtlasPixelBuffer(for tabID: UUID) -> CVPixelBuffer? {
+        lock.lock()
+        defer { lock.unlock() }
+        return previewAtlasByTabID[tabID]
+    }
+
     func removeTab(_ tabID: UUID) {
         lock.lock()
         framesByTabID.removeValue(forKey: tabID)
+        previewAtlasByTabID.removeValue(forKey: tabID)
         if primaryTabID == tabID {
             primaryTabID = nil
         }
@@ -67,6 +85,7 @@ final class WebBrowserSharedFrameStore: @unchecked Sendable {
     func clearAll() {
         lock.lock()
         framesByTabID.removeAll()
+        previewAtlasByTabID.removeAll()
         primaryTabID = nil
         fallbackBuffer = nil
         lock.unlock()
@@ -110,6 +129,56 @@ enum WebBrowserIOSurfaceExtractor {
         guard status == kCVReturnSuccess else { return nil }
         return unmanaged?.takeRetainedValue()
     }
+
+    /// Copies a borrowed CEF `OnAcceleratedPaint` `IOSurfaceRef` into an app-owned Metal-compatible
+    /// `CVPixelBuffer` synchronously during the paint callback so Chromium can safely recycle its
+    /// pooled surface without tearing or cross-frame corruption in the preview atlas.
+    static func copyToOwnedPixelBuffer(_ surface: IOSurfaceRef) -> CVPixelBuffer? {
+        let width = IOSurfaceGetWidth(surface)
+        let height = IOSurfaceGetHeight(surface)
+        guard width > 0, height > 0 else { return nil }
+
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [CFString: Any],
+        ]
+        var dstBuffer: CVPixelBuffer?
+        let createStatus = CVPixelBufferCreate(
+            kCFAllocatorDefault,
+            width,
+            height,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary,
+            &dstBuffer
+        )
+        guard createStatus == kCVReturnSuccess, let dst = dstBuffer else { return nil }
+
+        guard IOSurfaceLock(surface, .readOnly, nil) == kIOReturnSuccess else { return nil }
+        defer { IOSurfaceUnlock(surface, .readOnly, nil) }
+
+        guard CVPixelBufferLockBaseAddress(dst, []) == kCVReturnSuccess else { return nil }
+        defer { CVPixelBufferUnlockBaseAddress(dst, []) }
+
+        guard let dstBase = CVPixelBufferGetBaseAddress(dst) else { return nil }
+        let srcBase = IOSurfaceGetBaseAddress(surface)
+        let srcBytesPerRow = IOSurfaceGetBytesPerRow(surface)
+        let dstBytesPerRow = CVPixelBufferGetBytesPerRow(dst)
+        let copyBytesPerRow = min(width * 4, min(srcBytesPerRow, dstBytesPerRow))
+        guard copyBytesPerRow > 0 else { return nil }
+
+        if srcBytesPerRow == dstBytesPerRow && copyBytesPerRow == srcBytesPerRow {
+            memcpy(dstBase, srcBase, srcBytesPerRow * height)
+        } else {
+            for row in 0..<height {
+                memcpy(
+                    dstBase.advanced(by: row * dstBytesPerRow),
+                    srcBase.advanced(by: row * srcBytesPerRow),
+                    copyBytesPerRow
+                )
+            }
+        }
+        return dst
+    }
 }
 
 /// Publishes per-tab zero-copy GPU frames pushed by each Chromium (CEF) tab's hidden
@@ -135,6 +204,7 @@ final class WebBrowserCaptureService: NSObject, ObservableObject {
         let tabID: UUID
         var hasActiveSource = false
         var isCORSBlocked = false
+        var isPreviewAtlasActive = false
         var state: CaptureState = .waitingForSource
 
         init(tabID: UUID) {
@@ -351,6 +421,31 @@ final class WebBrowserCaptureService: NSObject, ObservableObject {
         }
 
         setTabState(.live(width: width, height: height), for: session)
+    }
+
+    func setPreviewAtlasActive(_ active: Bool, for tabID: UUID) {
+        if let session = sessions[tabID] {
+            session.isPreviewAtlasActive = active
+        }
+        if !active {
+            frameStore.storePreviewAtlas(nil, for: tabID)
+        }
+    }
+
+    func deliverPreviewAtlasIOSurface(_ surface: IOSurfaceRef, for tabID: UUID) {
+        guard isAvailable, let session = sessions[tabID], session.isPreviewAtlasActive else { return }
+        guard let pixelBuffer = WebBrowserIOSurfaceExtractor.copyToOwnedPixelBuffer(surface) else { return }
+        frameStore.storePreviewAtlas(pixelBuffer, for: tabID)
+    }
+
+    func deliverOwnedPreviewAtlasPixelBuffer(_ pixelBuffer: CVPixelBuffer, for tabID: UUID) {
+        guard isAvailable, let session = sessions[tabID], session.isPreviewAtlasActive else { return }
+        frameStore.storePreviewAtlas(pixelBuffer, for: tabID)
+    }
+
+    func clearPreviewAtlas(for tabID: UUID) {
+        sessions[tabID]?.isPreviewAtlasActive = false
+        frameStore.storePreviewAtlas(nil, for: tabID)
     }
 
     private func setTabState(_ next: CaptureState, for session: TabCaptureSession) {

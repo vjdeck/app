@@ -54,6 +54,7 @@
 		2A6C49559C753C0DF8C0BAC3 /* MediaLoadPreflightTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 79FD625B1F3C0726A36DE439 /* MediaLoadPreflightTests.swift */; };
 		2B111AE7287D2385FC2ACFF6 /* HotCueCacheTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 107504E31D220D2DCD9553B0 /* HotCueCacheTests.swift */; };
 		2C249F394E3298F3188C156F /* AppSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88E425768AB54C96FBFDF153 /* AppSettings.swift */; };
+		2CCF267D360F03BF53C954D4 /* WebBrowserSourcePickerButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = B63728407697D4686353C218 /* WebBrowserSourcePickerButton.swift */; };
 		2DD7A92730F5DD41E6D17732 /* libavutil.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = 32CAFC30C224312317DD96F6 /* libavutil.dylib */; };
 		2F32A84DBBBE0053429BA99C /* OSCService.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7B2F9D24C1C76910E41A3B4 /* OSCService.swift */; };
 		2FE85DFB0BBACC73703F1184 /* libavcodec.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = 16529359C4DF6293E60A1735 /* libavcodec.dylib */; };
@@ -515,6 +516,7 @@
 		B299D0541403C7D2EC8E5F45 /* PlaylistStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PlaylistStore.swift; sourceTree = "<group>"; };
 		B30DD8476E28E0B92BFA38AF /* MIDIService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MIDIService.swift; sourceTree = "<group>"; };
 		B55F3EDAEDBA2B81217BF10D /* ffmpeg */ = {isa = PBXFileReference; path = ffmpeg; sourceTree = "<group>"; };
+		B63728407697D4686353C218 /* WebBrowserSourcePickerButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebBrowserSourcePickerButton.swift; sourceTree = "<group>"; };
 		B8324489353849B7B683EB5D /* WaveformData.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WaveformData.swift; sourceTree = "<group>"; };
 		B941AEF90A09530D2AD4F054 /* libswresample.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; name = libswresample.dylib; path = Frameworks/FFmpeg/lib/libswresample.dylib; sourceTree = "<group>"; };
 		B9AFD494125F22914AC58391 /* delayed-video-thirty-minutes.mp4 */ = {isa = PBXFileReference; path = "delayed-video-thirty-minutes.mp4"; sourceTree = "<group>"; };
@@ -950,6 +952,7 @@
 				EE35D21673928FDD5025570A /* WebBrowserDeckRoutingButton.swift */,
 				A28F472FB8F546794A81AA63 /* WebBrowserMiniPreviewView.swift */,
 				F81CB5198F9B01B0801D7774 /* WebBrowserPlaybackBar.swift */,
+				B63728407697D4686353C218 /* WebBrowserSourcePickerButton.swift */,
 				D55D6EDBCB24C3D0AB96FBED /* WebBrowserTabHostView.swift */,
 				5A453759A43FD5753B3433E0 /* WebBrowserTabItemView.swift */,
 				120057BB69A3E21709A7D41C /* WebBrowserTabStrip.swift */,
@@ -1342,6 +1345,7 @@
 				6BD28FEC23F99340B94CDA18 /* WebBrowserMIDIController.swift in Sources */,
 				95CFE10A5DBB534C581706E0 /* WebBrowserMiniPreviewView.swift in Sources */,
 				79080B25EC45C7BE64C433AA /* WebBrowserPlaybackBar.swift in Sources */,
+				2CCF267D360F03BF53C954D4 /* WebBrowserSourcePickerButton.swift in Sources */,
 				58F38A94A434E8500C26AEC0 /* WebBrowserTab.swift in Sources */,
 				58EFD24D9560FDB2BAF6AE8F /* WebBrowserTabHostView.swift in Sources */,
 				BD23DD8D10FD99D893504B74 /* WebBrowserTabItemView.swift in Sources */,

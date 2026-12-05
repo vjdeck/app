@@ -252,8 +252,14 @@ class VJDeckMirrorClient : public CefClient,
                            public CefRenderHandler,
                            public CefLifeSpanHandler {
 public:
-    VJDeckMirrorClient(NSUUID *tabID, __weak id<VJDeckCEFTabDelegate> delegate)
-        : tab_id_(tabID), delegate_(delegate) {}
+    VJDeckMirrorClient(NSUUID *tabID,
+                       __weak id<VJDeckCEFTabDelegate> delegate,
+                       bool isPreviewAtlas = false)
+        : tab_id_(tabID),
+          delegate_(delegate),
+          is_preview_atlas_(isPreviewAtlas),
+          width_(isPreviewAtlas ? 528 : 1280),
+          height_(isPreviewAtlas ? 148 : 720) {}
 
     void UpdateSize(int width, int height) {
         int clampedW = std::max(2, std::min(3840, width));
@@ -384,13 +390,18 @@ public:
         // it, an output frame can tear or briefly show another frame's pixels.
         id<VJDeckCEFTabDelegate> del = delegate_;
         if (del) {
-            [del cefTab:tab_id_ didReceiveZeroCopyIOSurface:surface];
+            if (is_preview_atlas_) {
+                [del cefTab:tab_id_ didReceivePreviewAtlasIOSurface:surface];
+            } else {
+                [del cefTab:tab_id_ didReceiveZeroCopyIOSurface:surface];
+            }
         }
     }
 
 private:
     NSUUID *tab_id_;
     __weak id<VJDeckCEFTabDelegate> delegate_;
+    bool is_preview_atlas_ = false;
     std::mutex mutex_;
     CefRefPtr<CefBrowser> browser_;
     int width_ = 1280;
@@ -898,11 +909,13 @@ public:
                     NSString *trackerScript,
                     __weak id<VJDeckCEFTabDelegate> delegate,
                     CefRefPtr<VJDeckMirrorClient> mirrorClient,
+                    CefRefPtr<VJDeckMirrorClient> previewAtlasClient,
                     __weak NSView *containerView)
         : tab_id_(tabID),
           tracker_script_(trackerScript ? [trackerScript UTF8String] : ""),
           delegate_(delegate),
           mirror_client_(mirrorClient),
+          preview_atlas_client_(previewAtlasClient),
           container_view_(containerView) {}
 
     CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override { return this; }
@@ -949,10 +962,21 @@ public:
         }
     }
 
+    void SetPreviewAtlasAllowed(bool allowed) {
+        preview_atlas_allowed_.store(allowed);
+        if (!allowed && preview_atlas_client_) {
+            preview_atlas_client_->CloseMirror();
+        }
+    }
+
     void CloseAll() {
         is_closing_.store(true);
+        preview_atlas_allowed_.store(false);
         if (mirror_client_) {
             mirror_client_->Shutdown();
+        }
+        if (preview_atlas_client_) {
+            preview_atlas_client_->Shutdown();
         }
         CefRefPtr<CefBrowser> b;
         {
@@ -1039,6 +1063,9 @@ public:
         if (mirror_client_) {
             mirror_client_->CloseMirror();
         }
+        if (preview_atlas_client_) {
+            preview_atlas_client_->CloseMirror();
+        }
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (browser_.get() == browser.get()) {
@@ -1068,14 +1095,22 @@ public:
         // (an ad iframe, say) using the name gets ordinary popup handling, so it cannot take over
         // the shared-texture mirror that feeds the Decks.
         const std::string popupURL = target_url.ToString();
-        const bool isTrackerMirror = target_frame_name.ToString() == "__vjdeck_mirror"
-            && frame && frame->IsMain()
+        const std::string targetName = target_frame_name.ToString();
+        const bool isMainBlank = frame && frame->IsMain()
             && (popupURL.empty() || popupURL == "about:blank");
-        if (isTrackerMirror && !is_closing_.load()) {
+        if (targetName == "__vjdeck_mirror" && isMainBlank && !is_closing_.load()) {
             windowInfo.SetAsWindowless(nullptr);
             windowInfo.shared_texture_enabled = true;
             settings.windowless_frame_rate = 60;
             client = mirror_client_;
+            *no_javascript_access = false;
+            return false;
+        }
+        if (targetName == "__vjdeck_preview_atlas" && isMainBlank && preview_atlas_allowed_.load() && !is_closing_.load()) {
+            windowInfo.SetAsWindowless(nullptr);
+            windowInfo.shared_texture_enabled = true;
+            settings.windowless_frame_rate = 30;
+            client = preview_atlas_client_;
             *no_javascript_access = false;
             return false;
         }
@@ -1115,8 +1150,12 @@ public:
                      CefRefPtr<CefFrame> frame,
                      TransitionType transition_type) override {
         if (!frame->IsMain()) return;
+        preview_atlas_allowed_.store(false);
         if (mirror_client_) {
             mirror_client_->CloseMirror();
+        }
+        if (preview_atlas_client_) {
+            preview_atlas_client_->CloseMirror();
         }
         {
             std::lock_guard<std::mutex> lock(cors_mutex_);
@@ -1365,12 +1404,14 @@ private:
     std::string tracker_script_;
     __weak id<VJDeckCEFTabDelegate> delegate_;
     CefRefPtr<VJDeckMirrorClient> mirror_client_;
+    CefRefPtr<VJDeckMirrorClient> preview_atlas_client_;
     __weak NSView *container_view_;
     NSView *creation_parent_ = nil; // main thread only; see HoldParentUntilCreated
     std::mutex mutex_;
     CefRefPtr<CefBrowser> browser_;
     bool pending_muted_ = false;
     std::string pending_load_url_;
+    std::atomic<bool> preview_atlas_allowed_{false};
     std::atomic<bool> is_closing_{false};
     __weak NSEvent *last_key_equivalent_ = nil; // main thread only (OnKeyEvent)
     std::mutex cors_mutex_;
@@ -1853,6 +1894,7 @@ static NSView *VJDeckFindWebContentView(NSView *root) {
     NSUUID *_tabID;
     VJDeckCEFContainerView *_containerView;
     CefRefPtr<VJDeckMirrorClient> _mirrorClient;
+    CefRefPtr<VJDeckMirrorClient> _previewAtlasClient;
     CefRefPtr<VJDeckTabClient> _tabClient;
     BOOL _browserCreationPending;
     std::string _pendingURL;
@@ -1880,8 +1922,9 @@ static NSView *VJDeckFindWebContentView(NSView *root) {
         return self;
     }
 
-    _mirrorClient = new VJDeckMirrorClient(tabID, delegate);
-    _tabClient = new VJDeckTabClient(tabID, trackerScript, delegate, _mirrorClient, _containerView);
+    _mirrorClient = new VJDeckMirrorClient(tabID, delegate, false);
+    _previewAtlasClient = new VJDeckMirrorClient(tabID, delegate, true);
+    _tabClient = new VJDeckTabClient(tabID, trackerScript, delegate, _mirrorClient, _previewAtlasClient, _containerView);
     _pendingURL = initialURL.length > 0 ? [initialURL UTF8String] : "https://www.youtube.com";
     _browserCreationPending = YES;
 
@@ -1965,6 +2008,16 @@ static NSView *VJDeckFindWebContentView(NSView *root) {
     _mirrorClient->UpdateSize((int)width, (int)height);
 }
 
+- (void)updatePreviewAtlasWidth:(NSInteger)width height:(NSInteger)height {
+    if (!_previewAtlasClient) return;
+    _previewAtlasClient->UpdateSize((int)width, (int)height);
+}
+
+- (void)setPreviewAtlasAllowed:(BOOL)allowed {
+    if (!_tabClient) return;
+    _tabClient->SetPreviewAtlasAllowed(allowed ? true : false);
+}
+
 - (BOOL)pageHasKeyboardFocus {
     NSResponder *responder = _containerView.window.firstResponder;
     return [responder isKindOfClass:[NSView class]] && [(NSView *)responder isDescendantOf:_containerView];
@@ -1992,6 +2045,10 @@ static NSView *VJDeckFindWebContentView(NSView *root) {
     if (_mirrorClient) {
         _mirrorClient->Shutdown();
         _mirrorClient = nullptr;
+    }
+    if (_previewAtlasClient) {
+        _previewAtlasClient->Shutdown();
+        _previewAtlasClient = nullptr;
     }
 }
 

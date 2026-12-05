@@ -386,23 +386,7 @@ struct WebBrowserView: View {
             .help("Video mirrors raw <video> GPU frames at native resolution; Canvas mirrors WebGL/2D <canvas> visualizers")
 
             if let media = viewModel.selectedTab.detectedMedia, media.sourceCount > 1 {
-                Button {
-                    viewModel.selectedTab.cycleDetectedSource()
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.system(size: 9, weight: .semibold))
-                        Text("\(media.activeIndex + 1)/\(media.sourceCount)")
-                            .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    }
-                    .foregroundColor(.white.opacity(0.8))
-                    .padding(.horizontal, 8)
-                    .frame(height: 24)
-                    .background(WebBrowserChromePalette.shape.fill(WebBrowserChromePalette.control))
-                    .contentShape(WebBrowserChromePalette.shape)
-                }
-                .buttonStyle(.plain)
-                .help("Switch between detected media elements in this tab")
+                WebBrowserSourcePickerButton(tab: viewModel.selectedTab, media: media)
             }
 
             Divider()
