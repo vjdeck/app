@@ -14,14 +14,24 @@ protocol WebBrowserPageController: AnyObject {
     func updateMirrorSize(width: Int, height: Int)
     func updatePreviewAtlasSize(width: Int, height: Int)
     func setPreviewAtlasAllowed(_ allowed: Bool)
-    func fetchInMemory(url: URL, headers: [String: String], maxBytes: Int) async -> WebBrowserInMemoryFetchResponse?
+    func fetchInMemory(
+        url: URL,
+        pageOriginURL: URL?,
+        headers: [String: String],
+        maxBytes: Int
+    ) async -> WebBrowserInMemoryFetchResponse?
     func close()
 }
 
 extension WebBrowserPageController {
     func updatePreviewAtlasSize(width: Int, height: Int) {}
     func setPreviewAtlasAllowed(_ allowed: Bool) {}
-    func fetchInMemory(url: URL, headers: [String: String], maxBytes: Int) async -> WebBrowserInMemoryFetchResponse? {
+    func fetchInMemory(
+        url: URL,
+        pageOriginURL: URL?,
+        headers: [String: String],
+        maxBytes: Int
+    ) async -> WebBrowserInMemoryFetchResponse? {
         nil
     }
 }
@@ -125,6 +135,7 @@ final class WebBrowserViewModel: ObservableObject {
 
         observeSelectedTab()
         observeDecks()
+        observeWaveformCacheClear()
     }
 
     // MARK: - Tab Management
@@ -642,6 +653,31 @@ final class WebBrowserViewModel: ObservableObject {
             }
             .store(in: &cancellables)
         syncDeckObservers(decks: PlaylistViewModel.shared.activeDecks)
+    }
+
+    private func observeWaveformCacheClear() {
+        NotificationCenter.default.publisher(
+            for: WebBrowserWaveformService.cacheDidClearNotification,
+            object: waveformService
+        )
+            .sink { [weak self] _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.resetAllTabWaveforms()
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.resetAllTabWaveforms()
+                    }
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func resetAllTabWaveforms() {
+        for tab in tabs {
+            tab.resetWaveformState()
+        }
     }
 
     private func syncDeckObservers(decks: [Int: PlayerViewModel]) {

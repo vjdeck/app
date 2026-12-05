@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cfloat>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <string>
@@ -1013,8 +1014,14 @@ private:
 
 class VJDeckMediaObserverRequestHandler : public CefResourceRequestHandler {
 public:
-    VJDeckMediaObserverRequestHandler(NSUUID *tabID, __weak id<VJDeckCEFTabDelegate> delegate)
-        : tab_id_(tabID), delegate_(delegate) {}
+    VJDeckMediaObserverRequestHandler(NSUUID *tabID,
+                                      __weak id<VJDeckCEFTabDelegate> delegate,
+                                      std::shared_ptr<std::atomic<uint64_t>> navGeneration,
+                                      uint64_t capturedGen)
+        : tab_id_(tabID),
+          delegate_(delegate),
+          nav_generation_(std::move(navGeneration)),
+          captured_gen_(capturedGen) {}
 
     CefRefPtr<CefResponseFilter> GetResourceResponseFilter(CefRefPtr<CefBrowser> browser,
                                                            CefRefPtr<CefFrame> frame,
@@ -1022,6 +1029,9 @@ public:
                                                            CefRefPtr<CefResponse> response) override {
         @autoreleasepool {
             if (!request || !response) return nullptr;
+            if (!nav_generation_ || nav_generation_->load(std::memory_order_acquire) != captured_gen_) {
+                return nullptr;
+            }
             const int status = response->GetStatus();
             if (status != 200) return nullptr;
 
@@ -1052,7 +1062,8 @@ public:
                                 URLRequestStatus status,
                                 int64_t received_content_length) override {
         @autoreleasepool {
-            if (!filter_ || status != UR_SUCCESS || filter_->overflowed() || filter_->buffer().empty()) {
+            if (!filter_ || status != UR_SUCCESS || filter_->overflowed() || filter_->buffer().empty() ||
+                !nav_generation_ || nav_generation_->load(std::memory_order_acquire) != captured_gen_) {
                 filter_ = nullptr;
                 headers_ = nil;
                 return;
@@ -1068,7 +1079,10 @@ public:
 
             __weak id<VJDeckCEFTabDelegate> weakDel = delegate_;
             NSUUID *tid = tab_id_;
+            std::shared_ptr<std::atomic<uint64_t>> navGen = nav_generation_;
+            const uint64_t capturedGen = captured_gen_;
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (!navGen || navGen->load(std::memory_order_acquire) != capturedGen) return;
                 [weakDel cefTab:tid didObserveMediaManifest:body url:nsURL mimeType:nsMime headers:headers];
             });
         }
@@ -1077,6 +1091,8 @@ public:
 private:
     NSUUID *tab_id_;
     __weak id<VJDeckCEFTabDelegate> delegate_;
+    std::shared_ptr<std::atomic<uint64_t>> nav_generation_;
+    uint64_t captured_gen_ = 0;
     CefRefPtr<VJDeckManifestCaptureFilter> filter_;
     std::string url_;
     std::string mime_type_;
@@ -1085,59 +1101,207 @@ private:
     IMPLEMENT_REFCOUNTING(VJDeckMediaObserverRequestHandler);
 };
 
-// MARK: - Zero-Disk-Cache In-Memory URL Fetch (uses tab's Chromium cookies)
+// MARK: - Zero-Disk-Cache In-Memory URL Fetch (origin-scoped read-only cookie snapshot)
+
+static int EffectivePortForURL(NSURL *url) {
+    if (!url) return -1;
+    if (url.port != nil) {
+        return url.port.intValue;
+    }
+    NSString *scheme = url.scheme.lowercaseString;
+    if ([scheme isEqualToString:@"http"]) return 80;
+    if ([scheme isEqualToString:@"https"]) return 443;
+    return -1;
+}
+
+static bool HasSameOrigin(NSString *lhs, NSString *rhs) {
+    if (lhs.length == 0 || rhs.length == 0) return false;
+    NSURL *lhsURL = [NSURL URLWithString:lhs];
+    NSURL *rhsURL = [NSURL URLWithString:rhs];
+    if (!lhsURL || !rhsURL) return false;
+    NSString *lhsScheme = lhsURL.scheme.lowercaseString;
+    NSString *rhsScheme = rhsURL.scheme.lowercaseString;
+    NSString *lhsHost = lhsURL.host.lowercaseString;
+    NSString *rhsHost = rhsURL.host.lowercaseString;
+    if (lhsScheme.length == 0 || rhsScheme.length == 0 || lhsHost.length == 0 || rhsHost.length == 0) {
+        return false;
+    }
+    const int lhsPort = EffectivePortForURL(lhsURL);
+    const int rhsPort = EffectivePortForURL(rhsURL);
+    if (lhsPort < 0 || rhsPort < 0) return false;
+    return [lhsScheme isEqualToString:rhsScheme] &&
+           [lhsHost isEqualToString:rhsHost] &&
+           lhsPort == rhsPort;
+}
+
+static bool IsRedirectStatusCode(int statusCode) {
+    return statusCode == 301 || statusCode == 302 || statusCode == 303 ||
+           statusCode == 307 || statusCode == 308;
+}
+
+/// Read-only cookie collector for same-origin in-memory fetches. CEF runs Visit() on the UI thread
+/// and may skip Visit() altogether when 0 cookies match; the destructor always runs once visiting
+/// ends, guaranteeing exactly one delivery back onto TID_IO (or an abort signal if CEF is shutting down).
+class VJDeckCookieCollector : public CefCookieVisitor {
+public:
+    VJDeckCookieCollector(bool isHTTPS,
+                          std::function<void(const std::string &, bool)> onComplete)
+        : is_https_(isHTTPS), on_complete_(std::move(onComplete)) {}
+
+    ~VJDeckCookieCollector() override {
+        DeliverOnce();
+    }
+
+    bool Visit(const CefCookie &cookie,
+               int count,
+               int total,
+               bool &deleteCookie) override {
+        deleteCookie = false;
+        const bool skipSecure = cookie.secure && !is_https_;
+        const bool expired = cookie.has_expires && cookie.expires.val <= CefBaseTime::Now().val;
+        if (!skipSecure && !expired) {
+            std::string name = CefString(&cookie.name).ToString();
+            std::string value = CefString(&cookie.value).ToString();
+            auto hasControl = [](const std::string &s) {
+                return s.find_first_of("\r\n\0", 0, 3) != std::string::npos;
+            };
+            if (!name.empty() && !hasControl(name) && !hasControl(value)) {
+                if (!cookie_header_.empty()) cookie_header_.append("; ");
+                cookie_header_.append(name);
+                cookie_header_.push_back('=');
+                cookie_header_.append(value);
+            }
+        }
+        if (count + 1 >= total) {
+            DeliverOnce();
+        }
+        return true;
+    }
+
+private:
+    void DeliverOnce() {
+        if (delivered_.exchange(true)) return;
+        auto cb = std::make_shared<std::function<void(const std::string &, bool)>>(std::move(on_complete_));
+        on_complete_ = nullptr;
+        std::string header = std::move(cookie_header_);
+        if (!cb || !(*cb)) return;
+        if (!PostToCEFIOThread([cb, header = std::move(header)]() {
+                (*cb)(header, true);
+            })) {
+            (*cb)(std::string(), false);
+        }
+    }
+
+    bool is_https_ = false;
+    std::string cookie_header_;
+    std::atomic<bool> delivered_{false};
+    std::function<void(const std::string &, bool)> on_complete_;
+
+    IMPLEMENT_REFCOUNTING(VJDeckCookieCollector);
+};
 
 class VJDeckInMemoryFetchClient : public CefURLRequestClient {
 public:
+    static constexpr int kMaxRedirects = 5;
+
     using CompletionBlock = void (^)(NSData * _Nullable data,
                                      NSInteger statusCode,
                                      NSString * _Nullable mimeType,
+                                     NSString * _Nullable finalURL,
+                                     NSString * _Nullable contentRange,
                                      int64_t expectedTotalBytes);
 
-    VJDeckInMemoryFetchClient(size_t maxBytes,
+    VJDeckInMemoryFetchClient(NSString *initialURL,
+                              NSString * _Nullable pageOriginURL,
+                              NSDictionary<NSString *, NSString *> * _Nullable headers,
+                              size_t maxBytes,
+                              NSTimeInterval timeoutSeconds,
                               CompletionBlock completion,
                               std::function<void()> onDone)
-        : max_bytes_(maxBytes),
+        : current_url_([initialURL copy]),
+          page_origin_url_([pageOriginURL copy]),
+          current_headers_(SanitizeInitialHeaders(headers)),
+          max_bytes_(maxBytes),
+          timeout_seconds_(timeoutSeconds),
           completion_([completion copy]),
           on_done_(std::move(onDone)),
           buffer_([NSMutableData data]) {}
 
-    void StartOnIO(CefRefPtr<CefRequest> request, CefRefPtr<CefRequestContext> context) {
-        if (cancelled_.load()) {
-            Finish(nil, 0, nil, -1);
+    void StartOnIO(CefRefPtr<CefRequestContext> context) {
+        if (cancelled_.load() || finished_flag_.load()) {
+            buffer_ = nil;
+            Finish(nil, 0, nil, current_url_, nil, -1);
             return;
         }
-        url_request_ = CefURLRequest::Create(request, this, context);
-        if (!url_request_) {
-            Finish(nil, 0, nil, -1);
+        request_context_ = context;
+        if (timeout_seconds_ > 0 && !timeout_scheduled_) {
+            timeout_scheduled_ = true;
+            const int64_t delayMs = static_cast<int64_t>(timeout_seconds_ * 1000.0);
+            if (delayMs > 0) {
+                CefRefPtr<VJDeckInMemoryFetchClient> self(this);
+                CefPostDelayedTask(TID_IO, new VJDeckClosureTask([self]() {
+                    self->OnTimeoutOnIO();
+                }), delayMs);
+            }
         }
+        BeginHopOnIO();
     }
 
     void Cancel() {
         cancelled_.store(true);
         CefRefPtr<VJDeckInMemoryFetchClient> self(this);
-        PostToCEFIOThread([self]() {
-            @autoreleasepool {
-                self->buffer_ = nil;
-                if (self->url_request_) {
-                    self->url_request_->Cancel();
-                    self->url_request_ = nullptr;
+        // Report completion only after the IO thread has torn the request down, so the Swift caller
+        // never resumes while Chromium is still receiving bytes for this fetch.
+        if (!PostToCEFIOThread([self]() {
+                @autoreleasepool {
+                    self->buffer_ = nil;
+                    self->request_context_ = nullptr;
+                    if (self->url_request_) {
+                        self->url_request_->Cancel();
+                        self->url_request_ = nullptr;
+                    }
+                    self->Finish(nil, 0, nil, nil, nil, self->expected_total_.load());
                 }
-            }
-        });
-        Finish(nil, 0, nil, expected_total_.load());
+            })) {
+            // IO thread no longer accepts tasks (CEF shutting down): nothing is in flight on it, so
+            // finish now; buffer_ is released on destruction.
+            Finish(nil, 0, nil, nil, nil, expected_total_.load());
+        }
     }
 
     void OnRequestComplete(CefRefPtr<CefURLRequest> request) override {
         @autoreleasepool {
             url_request_ = nullptr;
+            if (cancelled_.load() || finished_flag_.load()) {
+                buffer_ = nil;
+                request_context_ = nullptr;
+                Finish(nil, 0, nil, current_url_, nil, expected_total_.load());
+                return;
+            }
+
             CefRefPtr<CefResponse> response = request ? request->GetResponse() : nullptr;
             const int statusCode = response ? response->GetStatus() : 0;
             NSString *mimeType = nil;
+            NSString *contentRange = nil;
             int64_t total = expected_total_.load();
+
             if (response) {
                 std::string mimeStr = response->GetMimeType().ToString();
                 if (!mimeStr.empty()) mimeType = [NSString stringWithUTF8String:mimeStr.c_str()];
+
+                if (IsRedirectStatusCode(statusCode) && !overflowed_.load()) {
+                    std::string locationStr = response->GetHeaderByName("Location").ToString();
+                    if (!locationStr.empty()) {
+                        if (FollowRedirectOnIO(locationStr)) {
+                            return;
+                        }
+                        buffer_ = nil;
+                        request_context_ = nullptr;
+                        Finish(nil, statusCode, mimeType, current_url_, nil, -1);
+                        return;
+                    }
+                }
+
                 if (total < 0) {
                     CefString cl = response->GetHeaderByName("Content-Length");
                     if (!cl.empty()) {
@@ -1148,6 +1312,7 @@ public:
                 CefString cr = response->GetHeaderByName("Content-Range");
                 if (!cr.empty()) {
                     const std::string crStr = cr.ToString();
+                    contentRange = [NSString stringWithUTF8String:crStr.c_str()];
                     const size_t slash = crStr.find('/');
                     if (slash != std::string::npos && slash + 1 < crStr.size()) {
                         const int64_t parsedTotal = strtoll(crStr.c_str() + slash + 1, nullptr, 10);
@@ -1162,14 +1327,18 @@ public:
                             !cancelled_.load() &&
                             !overflowed_.load();
             NSData *resultData = ok ? [buffer_ copy] : nil;
+            NSString *finalURL = current_url_;
             buffer_ = nil;
-            Finish(resultData, statusCode, mimeType, total);
+            request_context_ = nullptr;
+            Finish(resultData, statusCode, mimeType, finalURL, contentRange, total);
         }
     }
 
     void OnUploadProgress(CefRefPtr<CefURLRequest> request, int64_t current, int64_t total) override {}
 
     void OnDownloadProgress(CefRefPtr<CefURLRequest> request, int64_t current, int64_t total) override {
+        CefRefPtr<CefResponse> response = request ? request->GetResponse() : nullptr;
+        if (response && IsRedirectStatusCode(response->GetStatus())) return;
         if (total > 0) {
             expected_total_.store(total);
             if (static_cast<uint64_t>(total) > max_bytes_) {
@@ -1181,6 +1350,9 @@ public:
 
     void OnDownloadData(CefRefPtr<CefURLRequest> request, const void *data, size_t data_length) override {
         if (cancelled_.load() || overflowed_.load() || !data || data_length == 0) return;
+        CefRefPtr<CefResponse> response = request ? request->GetResponse() : nullptr;
+        if (response && IsRedirectStatusCode(response->GetStatus())) return;
+        if (!buffer_) return;
         if (buffer_.length + data_length > max_bytes_) {
             overflowed_.store(true);
             buffer_ = nil;
@@ -1200,13 +1372,168 @@ public:
     }
 
 private:
-    void Finish(NSData *data, NSInteger statusCode, NSString *mimeType, int64_t expectedTotal) {
+    static NSDictionary<NSString *, NSString *> *SanitizeInitialHeaders(
+        NSDictionary<NSString *, NSString *> * _Nullable headers) {
+        NSMutableDictionary<NSString *, NSString *> *result = [NSMutableDictionary dictionary];
+        for (NSString *key in headers) {
+            NSString *val = headers[key];
+            if (![key isKindOfClass:[NSString class]] || ![val isKindOfClass:[NSString class]]) continue;
+            if ([key caseInsensitiveCompare:@"Cookie"] == NSOrderedSame) continue;
+            result[key] = val;
+        }
+        return [result copy];
+    }
+
+    static NSDictionary<NSString *, NSString *> *StripCredentialHeaders(
+        NSDictionary<NSString *, NSString *> * _Nullable headers) {
+        NSMutableDictionary<NSString *, NSString *> *result = [NSMutableDictionary dictionary];
+        for (NSString *key in headers) {
+            NSString *val = headers[key];
+            if (![key isKindOfClass:[NSString class]] || ![val isKindOfClass:[NSString class]]) continue;
+            if ([key caseInsensitiveCompare:@"Cookie"] == NSOrderedSame ||
+                [key caseInsensitiveCompare:@"Authorization"] == NSOrderedSame ||
+                [key caseInsensitiveCompare:@"Origin"] == NSOrderedSame) {
+                continue;
+            }
+            result[key] = val;
+        }
+        return [result copy];
+    }
+
+    void OnTimeoutOnIO() {
+        if (finished_flag_.load() || cancelled_.load()) return;
+        cancelled_.store(true);
+        @autoreleasepool {
+            buffer_ = nil;
+            request_context_ = nullptr;
+            if (url_request_) {
+                url_request_->Cancel();
+                url_request_ = nullptr;
+            }
+        }
+        Finish(nil, 0, nil, current_url_, nil, expected_total_.load());
+    }
+
+    void BeginHopOnIO() {
+        @autoreleasepool {
+            if (cancelled_.load() || finished_flag_.load() || current_url_.length == 0) {
+                buffer_ = nil;
+                request_context_ = nullptr;
+                Finish(nil, 0, nil, current_url_, nil, -1);
+                return;
+            }
+
+            if (HasSameOrigin(current_url_, page_origin_url_)) {
+                // Read from the tab's own cookie jar (falls back to the global one).
+                CefRefPtr<CefCookieManager> cookieManager =
+                    request_context_ ? request_context_->GetCookieManager(nullptr) : nullptr;
+                if (!cookieManager) {
+                    cookieManager = CefCookieManager::GetGlobalManager(nullptr);
+                }
+                if (cookieManager) {
+                    NSURL *parsed = [NSURL URLWithString:current_url_];
+                    const bool isHTTPS = [parsed.scheme.lowercaseString isEqualToString:@"https"];
+                    CefRefPtr<VJDeckInMemoryFetchClient> self(this);
+                    CefRefPtr<VJDeckCookieCollector> visitor = new VJDeckCookieCollector(
+                        isHTTPS,
+                        [self](const std::string &cookieHeader, bool onIOThread) {
+                            if (!onIOThread) {
+                                self->cancelled_.store(true);
+                                self->Finish(nil, 0, nil, nil, nil, -1);
+                                return;
+                            }
+                            self->LaunchRequestOnIO(cookieHeader);
+                        });
+                    cookieManager->VisitUrlCookies([current_url_ UTF8String], true, visitor);
+                    return;
+                }
+            }
+
+            LaunchRequestOnIO(std::string());
+        }
+    }
+
+    void LaunchRequestOnIO(const std::string &cookieHeader) {
+        @autoreleasepool {
+            if (cancelled_.load() || finished_flag_.load() || current_url_.length == 0) {
+                buffer_ = nil;
+                request_context_ = nullptr;
+                Finish(nil, 0, nil, current_url_, nil, -1);
+                return;
+            }
+
+            CefRefPtr<CefRequest> request = CefRequest::Create();
+            request->SetURL([current_url_ UTF8String]);
+            request->SetMethod("GET");
+            // Never set UR_FLAG_ALLOW_STORED_CREDENTIALS: prevents Set-Cookie persistence into the
+            // permanent Chromium profile and blocks automatic cross-origin SameSite cookie attachment.
+            request->SetFlags(UR_FLAG_DISABLE_CACHE | UR_FLAG_STOP_ON_REDIRECT | UR_FLAG_NO_RETRY_ON_5XX);
+
+            CefRequest::HeaderMap headerMap;
+            for (NSString *key in current_headers_) {
+                NSString *val = current_headers_[key];
+                if (![key isKindOfClass:[NSString class]] || ![val isKindOfClass:[NSString class]]) continue;
+                if ([key caseInsensitiveCompare:@"Cookie"] == NSOrderedSame) continue;
+                if ([key caseInsensitiveCompare:@"Referer"] == NSOrderedSame) {
+                    request->SetReferrer([val UTF8String], REFERRER_POLICY_DEFAULT);
+                    continue;
+                }
+                headerMap.insert(std::make_pair(CefString([key UTF8String]), CefString([val UTF8String])));
+            }
+            if (!cookieHeader.empty()) {
+                headerMap.insert(std::make_pair(CefString("Cookie"), CefString(cookieHeader)));
+            }
+            if (!headerMap.empty()) {
+                request->SetHeaderMap(headerMap);
+            }
+
+            url_request_ = CefURLRequest::Create(request, this, request_context_);
+            if (!url_request_) {
+                buffer_ = nil;
+                request_context_ = nullptr;
+                Finish(nil, 0, nil, current_url_, nil, -1);
+            }
+        }
+    }
+
+    bool FollowRedirectOnIO(const std::string &locationStr) {
+        if (redirect_count_ >= kMaxRedirects) return false;
+        NSString *locationNS = [NSString stringWithUTF8String:locationStr.c_str()];
+        NSURL *baseURL = current_url_ ? [NSURL URLWithString:current_url_] : nil;
+        NSURL *resolved = (locationNS.length > 0 && baseURL)
+            ? [NSURL URLWithString:locationNS relativeToURL:baseURL].absoluteURL
+            : nil;
+        NSString *nextScheme = resolved.scheme.lowercaseString;
+        NSString *nextURL = resolved.absoluteString;
+        if (!resolved || nextURL.length == 0 ||
+            !([nextScheme isEqualToString:@"http"] || [nextScheme isEqualToString:@"https"])) {
+            return false;
+        }
+
+        redirect_count_++;
+        current_url_ = [nextURL copy];
+        if (!HasSameOrigin(current_url_, page_origin_url_)) {
+            current_headers_ = StripCredentialHeaders(current_headers_);
+        }
+        buffer_ = [NSMutableData data];
+        expected_total_.store(-1);
+        BeginHopOnIO();
+        return true;
+    }
+
+    void Finish(NSData *data,
+                NSInteger statusCode,
+                NSString *mimeType,
+                NSString *finalURL,
+                NSString *contentRange,
+                int64_t expectedTotal) {
         CompletionBlock completion = nil;
         std::function<void()> onDone;
         {
             std::lock_guard<std::mutex> lock(finish_mutex_);
             if (finished_) return;
             finished_ = true;
+            finished_flag_.store(true);
             completion = completion_;
             completion_ = nil;
             onDone = std::move(on_done_);
@@ -1214,20 +1541,28 @@ private:
         if (onDone) onDone();
         if (completion) {
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                completion(data, statusCode, mimeType, expectedTotal);
+                completion(data, statusCode, mimeType, finalURL, contentRange, expectedTotal);
             });
         }
     }
 
+    NSString *current_url_;
+    NSString *page_origin_url_;
+    NSDictionary<NSString *, NSString *> *current_headers_;
     size_t max_bytes_;
+    NSTimeInterval timeout_seconds_;
+    bool timeout_scheduled_ = false;
+    int redirect_count_ = 0;
     std::mutex finish_mutex_;
     bool finished_ = false;
+    std::atomic<bool> finished_flag_{false};
     CompletionBlock completion_;
     std::function<void()> on_done_;
     NSMutableData *buffer_;
     std::atomic<bool> cancelled_{false};
     std::atomic<bool> overflowed_{false};
     std::atomic<int64_t> expected_total_{-1};
+    CefRefPtr<CefRequestContext> request_context_;
     CefRefPtr<CefURLRequest> url_request_;
 
     IMPLEMENT_REFCOUNTING(VJDeckInMemoryFetchClient);
@@ -1487,6 +1822,7 @@ public:
                      CefRefPtr<CefFrame> frame,
                      TransitionType transition_type) override {
         if (!frame->IsMain()) return;
+        nav_generation_->fetch_add(1, std::memory_order_acq_rel);
         preview_atlas_allowed_.store(false);
         if (mirror_client_) {
             mirror_client_->CloseMirror();
@@ -1542,6 +1878,11 @@ public:
                          const CefString &url) override {
         if (!frame->IsMain()) return;
         std::string u = url.ToString();
+        const std::string nonFragment = StripURLFragment(u);
+        if (!last_non_fragment_url_.empty() && nonFragment != last_non_fragment_url_) {
+            nav_generation_->fetch_add(1, std::memory_order_acq_rel);
+        }
+        last_non_fragment_url_ = nonFragment;
         NSString *nsURL = [NSString stringWithUTF8String:u.c_str()];
         __weak id<VJDeckCEFTabDelegate> weakDel = delegate_;
         NSUUID *tid = tab_id_;
@@ -1659,7 +2000,8 @@ public:
         }
         if (resourceType == RT_XHR || resourceType == RT_MEDIA ||
             resourceType == RT_SUB_RESOURCE || resourceType == RT_PREFETCH) {
-            return new VJDeckMediaObserverRequestHandler(tab_id_, delegate_);
+            const uint64_t capturedGen = nav_generation_->load(std::memory_order_acquire);
+            return new VJDeckMediaObserverRequestHandler(tab_id_, delegate_, nav_generation_, capturedGen);
         }
         return nullptr;
     }
@@ -1759,6 +2101,8 @@ private:
     std::mutex cors_mutex_;
     std::vector<std::string> cors_media_urls_; // fragment-free media URLs proxied with CORS headers
     uint64_t cors_generation_ = 0;             // bumped on each main-frame load
+    std::shared_ptr<std::atomic<uint64_t>> nav_generation_{std::make_shared<std::atomic<uint64_t>>(0)};
+    std::string last_non_fragment_url_;        // main thread only (OnAddressChange)
 
     IMPLEMENT_REFCOUNTING(VJDeckTabClient);
 };
@@ -2381,11 +2725,15 @@ static NSView *VJDeckFindWebContentView(NSView *root) {
 }
 
 - (nullable NSUUID *)fetchInMemoryURL:(NSString *)urlString
+                        pageOriginURL:(nullable NSString *)pageOriginURL
                               headers:(nullable NSDictionary<NSString *, NSString *> *)headers
                              maxBytes:(NSUInteger)maxBytes
+                       timeoutSeconds:(NSTimeInterval)timeoutSeconds
                            completion:(void (^)(NSData * _Nullable data,
                                               NSInteger statusCode,
                                               NSString * _Nullable mimeType,
+                                              NSString * _Nullable finalURL,
+                                              NSString * _Nullable contentRange,
                                               int64_t expectedTotalBytes))completion {
     if (!completion) return nil;
     NSURL *parsedURL = urlString.length > 0 ? [NSURL URLWithString:urlString] : nil;
@@ -2393,7 +2741,7 @@ static NSView *VJDeckFindWebContentView(NSView *root) {
     if (!parsedURL || !([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"]) ||
         maxBytes == 0 || !_tabClient || g_cefShuttingDown.load()) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            completion(nil, 0, nil, -1);
+            completion(nil, 0, nil, nil, nil, -1);
         });
         return nil;
     }
@@ -2405,30 +2753,13 @@ static NSView *VJDeckFindWebContentView(NSView *root) {
     NSUUID *token = [NSUUID UUID];
     std::string tokenKey = [token.UUIDString UTF8String];
 
-    CefRefPtr<CefRequest> request = CefRequest::Create();
-    request->SetURL([urlString UTF8String]);
-    request->SetMethod("GET");
-    // Zero disk persistence (UR_FLAG_DISABLE_CACHE) + tab's live cookies (UR_FLAG_ALLOW_STORED_CREDENTIALS).
-    request->SetFlags(UR_FLAG_DISABLE_CACHE | UR_FLAG_ALLOW_STORED_CREDENTIALS | UR_FLAG_NO_RETRY_ON_5XX);
-
-    CefRequest::HeaderMap headerMap;
-    for (NSString *key in headers) {
-        NSString *val = headers[key];
-        if (![key isKindOfClass:[NSString class]] || ![val isKindOfClass:[NSString class]]) continue;
-        if ([key caseInsensitiveCompare:@"Cookie"] == NSOrderedSame) continue;
-        if ([key caseInsensitiveCompare:@"Referer"] == NSOrderedSame) {
-            request->SetReferrer([val UTF8String], REFERRER_POLICY_DEFAULT);
-            continue;
-        }
-        headerMap.insert(std::make_pair(CefString([key UTF8String]), CefString([val UTF8String])));
-    }
-    if (!headerMap.empty()) {
-        request->SetHeaderMap(headerMap);
-    }
-
     __weak VJDeckCEFTabController *weakSelf = self;
     CefRefPtr<VJDeckInMemoryFetchClient> client = new VJDeckInMemoryFetchClient(
+        urlString,
+        pageOriginURL,
+        headers,
         static_cast<size_t>(maxBytes),
+        timeoutSeconds,
         completion,
         [weakSelf, tokenKey]() {
             VJDeckCEFTabController *strongSelf = weakSelf;
@@ -2443,8 +2774,8 @@ static NSView *VJDeckFindWebContentView(NSView *root) {
         _activeFetches[tokenKey] = client;
     }
 
-    if (!PostToCEFIOThread([client, request, requestContext]() {
-            client->StartOnIO(request, requestContext);
+    if (!PostToCEFIOThread([client, requestContext]() {
+            client->StartOnIO(requestContext);
         })) {
         client->Cancel();
         return nil;

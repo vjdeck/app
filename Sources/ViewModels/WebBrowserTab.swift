@@ -645,13 +645,24 @@ final class WebBrowserTab: Identifiable, ObservableObject {
         return components.string ?? url.absoluteString
     }
 
+    private static func normalizedWaveformMediaSrc(_ mediaSrc: String) -> String {
+        let trimmed = mediaSrc.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if let url = URL(string: trimmed),
+           let scheme = url.scheme?.lowercased(),
+           scheme == "http" || scheme == "https" {
+            return strippedFragmentURLString(url)
+        }
+        return trimmed
+    }
+
     private static func waveformBaseKey(
         pageURL: URL,
         mediaSrc: String,
         activeSourceID: Int
     ) -> String {
         let strippedPageURL = strippedFragmentURLString(pageURL)
-        let normalizedSrc = mediaSrc.hasPrefix("http") ? mediaSrc : ""
+        let normalizedSrc = normalizedWaveformMediaSrc(mediaSrc)
         return "\(strippedPageURL)|\(normalizedSrc)|\(activeSourceID)"
     }
 
@@ -806,7 +817,12 @@ final class WebBrowserTab: Identifiable, ObservableObject {
         let fetcher: WebBrowserInMemoryFetcher? = controller.map { pageController in
             { [weak pageController] url, headers, maxBytes in
                 guard let pageController else { return nil }
-                return await pageController.fetchInMemory(url: url, headers: headers, maxBytes: maxBytes)
+                return await pageController.fetchInMemory(
+                    url: url,
+                    pageOriginURL: pageURL,
+                    headers: headers,
+                    maxBytes: maxBytes
+                )
             }
         }
 
@@ -867,16 +883,17 @@ final class WebBrowserTab: Identifiable, ObservableObject {
                     self.waveformData = nil
                 }
                 #if DEBUG
+                let logHost = pageURL.host ?? "web"
                 if let result {
                     self.waveformDebugSource = String(
                         format: "WF: %@ (%.1fs)",
                         result.source.debugLabel,
                         result.elapsedSeconds
                     )
-                    print("[BrowserWaveform] Loaded via \(result.source.debugLabel) in \(String(format: "%.2fs", result.elapsedSeconds)) for \(pageURL.absoluteString)")
+                    print("[BrowserWaveform] Loaded via \(result.source.debugLabel) in \(String(format: "%.2fs", result.elapsedSeconds)) for \(logHost)")
                 } else {
                     self.waveformDebugSource = "WF: Failed"
-                    print("[BrowserWaveform] Unavailable for \(pageURL.absoluteString)")
+                    print("[BrowserWaveform] Unavailable for \(logHost)")
                 }
                 #endif
             }

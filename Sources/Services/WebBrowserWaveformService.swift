@@ -6,10 +6,67 @@ struct WebBrowserInMemoryFetchResponse: Sendable {
     let data: Data
     let statusCode: Int
     let mimeType: String?
+    /// URL that produced the body after redirects; nil means the request URL.
+    let finalURL: URL?
+    /// Raw `Content-Range` response header, if any.
+    let contentRange: String?
     let expectedTotalBytes: Int64
+
+    init(
+        data: Data,
+        statusCode: Int,
+        mimeType: String?,
+        finalURL: URL? = nil,
+        contentRange: String? = nil,
+        expectedTotalBytes: Int64
+    ) {
+        self.data = data
+        self.statusCode = statusCode
+        self.mimeType = mimeType
+        self.finalURL = finalURL
+        self.contentRange = contentRange
+        self.expectedTotalBytes = expectedTotalBytes
+    }
 }
 
-/// Fetches an http(s) resource purely into RAM (zero disk cache, preserving the tab's cookies).
+/// A parsed `Content-Range: bytes <start>-<end>/<total|*>` header.
+struct HTTPContentRange: Equatable, Sendable {
+    let start: Int64
+    let end: Int64
+    let total: Int64?
+
+    var length: Int64 { end - start + 1 }
+
+    init?(headerValue: String?) {
+        guard let headerValue else { return nil }
+        let trimmed = headerValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.lowercased().hasPrefix("bytes ") else { return nil }
+        let spec = trimmed.dropFirst("bytes ".count).trimmingCharacters(in: .whitespaces)
+        let rangeAndTotal = spec.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+        guard rangeAndTotal.count == 2 else { return nil }
+        let bounds = rangeAndTotal[0].split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard bounds.count == 2,
+              let start = Int64(bounds[0]),
+              let end = Int64(bounds[1]),
+              start >= 0, end >= start,
+              end < Int64.max else {
+            return nil
+        }
+        let totalText = rangeAndTotal[1]
+        let total: Int64?
+        if totalText == "*" {
+            total = nil
+        } else {
+            guard let parsedTotal = Int64(totalText), parsedTotal > end else { return nil }
+            total = parsedTotal
+        }
+        self.start = start
+        self.end = end
+        self.total = total
+    }
+}
+
+/// Fetches an http(s) resource purely into RAM (zero disk cache, origin-scoped read-only cookies).
 typealias WebBrowserInMemoryFetcher = @Sendable (
     _ url: URL,
     _ headers: [String: String],
@@ -120,6 +177,17 @@ final class WebBrowserWaveformService: @unchecked Sendable {
     static let targetSampleCount: Int = 5_000
     static let maxSessionCacheEntries: Int = 32
 
+    /// Posted (on the clearing thread, object = the service) after `clearSessionCache()` so open
+    /// tabs and Decks drop waveforms that were derived from the cleared session.
+    static let cacheDidClearNotification = Notification.Name("WebBrowserWaveformService.cacheDidClear")
+
+    /// Wall-clock budget for one in-memory fetch: a base allowance plus ~2 MiB/s for the payload cap,
+    /// so a stalled request cannot pin an analysis forever while large direct files still finish.
+    static func inMemoryFetchTimeoutSeconds(forMaxBytes maxBytes: Int) -> Double {
+        let payloadSeconds = Double(max(0, maxBytes)) / Double(2 * 1024 * 1024)
+        return min(120.0, 15.0 + payloadSeconds)
+    }
+
     typealias YTDLPAudioFetcher = @Sendable (_ pageURL: URL, _ maxBytes: Int) async -> Data?
 
     private struct CacheKey: Hashable {
@@ -132,6 +200,8 @@ final class WebBrowserWaveformService: @unchecked Sendable {
     private let cacheLock = NSLock()
     private var cache: [CacheKey: WaveformData] = [:]
     private var cacheOrder: [CacheKey] = []
+    /// Bumped by `clearSessionCache()`; analyses that started before a clear never store results.
+    private var cacheGeneration: UInt64 = 0
 
     private let ytDLPFetcher: YTDLPAudioFetcher
     private let targetSampleCount: Int
@@ -140,7 +210,9 @@ final class WebBrowserWaveformService: @unchecked Sendable {
         ytDLPFetcher: YTDLPAudioFetcher? = nil,
         targetSampleCount: Int = WebBrowserWaveformService.targetSampleCount
     ) {
-        self.ytDLPFetcher = ytDLPFetcher ?? Self.defaultYTDLPFetcher
+        self.ytDLPFetcher = ytDLPFetcher ?? { pageURL, maxBytes in
+            await Self.defaultYTDLPFetcher(pageURL: pageURL, maxBytes: maxBytes)
+        }
         self.targetSampleCount = targetSampleCount
     }
 
@@ -191,7 +263,9 @@ final class WebBrowserWaveformService: @unchecked Sendable {
         cacheLock.lock()
         cache.removeAll()
         cacheOrder.removeAll()
+        cacheGeneration &+= 1
         cacheLock.unlock()
+        NotificationCenter.default.post(name: Self.cacheDidClearNotification, object: self)
     }
 
     func analyze(_ request: WebBrowserWaveformRequest) async -> WebBrowserWaveformAnalysisResult? {
@@ -203,6 +277,7 @@ final class WebBrowserWaveformService: @unchecked Sendable {
         }
 
         let startTime = CFAbsoluteTimeGetCurrent()
+        let generation = currentCacheGeneration()
         let key = makeCacheKey(
             pageURL: request.pageURL,
             mediaSrc: request.mediaSrc,
@@ -228,7 +303,7 @@ final class WebBrowserWaveformService: @unchecked Sendable {
             )
             switch outcome {
             case .success(let result):
-                storeCache(result.waveform, for: key)
+                storeCache(result.waveform, for: key, generation: generation)
                 return WebBrowserWaveformAnalysisResult(
                     waveform: result.waveform,
                     source: result.source,
@@ -252,7 +327,7 @@ final class WebBrowserWaveformService: @unchecked Sendable {
                 browserDuration: request.browserDuration,
                 fetcher: fetcher
             ) {
-                storeCache(waveform, for: key)
+                storeCache(waveform, for: key, generation: generation)
                 return WebBrowserWaveformAnalysisResult(
                     waveform: waveform,
                     source: .browserDirectMedia,
@@ -276,7 +351,7 @@ final class WebBrowserWaveformService: @unchecked Sendable {
                 from: audioData,
                 browserDuration: request.browserDuration
             ) {
-                storeCache(waveform, for: key)
+                storeCache(waveform, for: key, generation: generation)
                 return WebBrowserWaveformAnalysisResult(
                     waveform: waveform,
                     source: .ytDLPFallback,
@@ -549,10 +624,14 @@ final class WebBrowserWaveformService: @unchecked Sendable {
                     let subData: Data
                     let subBaseHeaders: [String: String]
                     let subOriginURL: URL
+                    // Relative segment/key URIs resolve against the URL that actually served the
+                    // playlist, which differs from `candidate.url` after a redirect.
+                    let subPlaylistBaseURL: URL
 
                     if let observedSub = observedByURL[lookupKey] {
                         attemptedObservedMediaURLs.insert(lookupKey)
                         subData = observedSub.body
+                        subPlaylistBaseURL = observedSub.url
                         if !observedSub.headers.isEmpty {
                             subBaseHeaders = observedSub.headers
                             subOriginURL = observedSub.url
@@ -566,16 +645,18 @@ final class WebBrowserWaveformService: @unchecked Sendable {
                             manifestURL: manifest.url,
                             targetURL: candidate.url
                         )
-                        guard let subResp = await fetcher(candidate.url, reqHeaders, Self.maxManifestBytes) else {
+                        guard let subResp = await fetcher(candidate.url, reqHeaders, Self.maxManifestBytes),
+                              subResp.statusCode == 200 else {
                             continue
                         }
                         subData = subResp.data
                         subBaseHeaders = manifest.headers
                         subOriginURL = manifest.url
+                        subPlaylistBaseURL = subResp.finalURL ?? candidate.url
                     }
 
                     guard let subText = Self.decodePlaylistText(subData) else { continue }
-                    switch HLSManifestParser.parse(text: subText, baseURL: candidate.url) {
+                    switch HLSManifestParser.parse(text: subText, baseURL: subPlaylistBaseURL) {
                     case .drmProtected:
                         let declared = Self.extractHLSDeclaredDuration(from: subText)
                         if Self.isManifestDurationCompatible(declared: declared, browser: browserDuration) {
@@ -655,12 +736,25 @@ final class WebBrowserWaveformService: @unchecked Sendable {
 
         let budget = ByteBudget(limit: Self.maxAudioPayloadBytes)
 
-        // Pre-fetch unique AES-128 keys for both init segment and media segments first.
+        // HLS playlists may switch `#EXT-X-MAP` mid-stream. The parser then leaves `initSegment`
+        // nil and tags every segment with its own map, so each run decodes with its own init.
+        let usesPerSegmentMaps = plan.initSegment == nil && plan.segments.contains { $0.mapSegment != nil }
+        var uniqueMaps: [MediaMapSegment] = []
+        if usesPerSegmentMaps {
+            for segment in plan.segments {
+                if let map = segment.mapSegment, !uniqueMaps.contains(map) {
+                    uniqueMaps.append(map)
+                }
+            }
+        }
+
+        // Pre-fetch unique AES-128 keys for init sections and media segments first.
         var keyCache: [URL: Data] = [:]
         var refsNeedingKeys: [MediaSegmentReference] = []
         if let initRef = plan.initSegment {
             refsNeedingKeys.append(initRef)
         }
+        refsNeedingKeys.append(contentsOf: uniqueMaps.map(\.asSegmentReference))
         refsNeedingKeys.append(contentsOf: plan.segments)
 
         for ref in refsNeedingKeys {
@@ -672,18 +766,21 @@ final class WebBrowserWaveformService: @unchecked Sendable {
                     targetURL: enc.keyURL
                 )
                 guard let keyResp = await fetcher(enc.keyURL, keyHeaders, 1024),
+                      keyResp.statusCode == 200,
                       keyResp.data.count == kCCKeySizeAES128 else {
                     return nil
                 }
                 keyCache[enc.keyURL] = keyResp.data
             }
         }
+        let keySnapshot = keyCache
 
-        // Fetch optional initialization segment (e.g. fMP4 init.mp4), decrypting if encrypted.
+        // Fetch initialization sections (e.g. fMP4 init.mp4), decrypting if encrypted.
         var initData: Data?
         if let initRef = plan.initSegment {
-            guard let rawInit = await fetchSegment(
+            guard let data = await fetchDecryptedSegment(
                 initRef,
+                keys: keySnapshot,
                 baseHeaders: headers,
                 manifestURL: manifestURL,
                 budget: budget,
@@ -691,54 +788,49 @@ final class WebBrowserWaveformService: @unchecked Sendable {
             ) else {
                 return nil
             }
-            if let enc = initRef.encryption, let key = keyCache[enc.keyURL] {
-                guard let decrypted = Self.decryptAES128CBC(
-                    data: rawInit,
-                    key: key,
-                    iv: enc.iv ?? Self.mediaSequenceIV(initRef.mediaSequence)
-                ) else {
-                    return nil
-                }
-                initData = decrypted
-            } else {
-                initData = rawInit
+            initData = data
+        }
+        var mapDatas: [Data] = []
+        mapDatas.reserveCapacity(uniqueMaps.count)
+        for map in uniqueMaps {
+            guard let data = await fetchDecryptedSegment(
+                map.asSegmentReference,
+                keys: keySnapshot,
+                baseHeaders: headers,
+                manifestURL: manifestURL,
+                budget: budget,
+                fetcher: fetcher
+            ) else {
+                return nil
             }
+            mapDatas.append(data)
         }
 
         // Fetch media segments with bounded concurrency and shared RAM budget.
         let segmentCount = plan.segments.count
         var segmentDatas = Array<Data?>(repeating: nil, count: segmentCount)
-        let keySnapshot = keyCache
 
         let fetchSucceeded = await withTaskGroup(of: (Int, Data?).self, returning: Bool.self) { group in
-            var nextIndex = 0
-            let initialBatch = min(Self.maxConcurrentSegmentFetches, segmentCount)
-            for _ in 0..<initialBatch {
-                let idx = nextIndex
-                nextIndex += 1
+            func enqueue(_ idx: Int, into group: inout TaskGroup<(Int, Data?)>) {
                 let ref = plan.segments[idx]
                 group.addTask {
-                    guard let raw = await self.fetchSegment(
+                    let data = await self.fetchDecryptedSegment(
                         ref,
+                        keys: keySnapshot,
                         baseHeaders: headers,
                         manifestURL: manifestURL,
                         budget: budget,
                         fetcher: fetcher
-                    ) else {
-                        return (idx, nil)
-                    }
-                    if let enc = ref.encryption, let key = keySnapshot[enc.keyURL] {
-                        guard let decrypted = Self.decryptAES128CBC(
-                            data: raw,
-                            key: key,
-                            iv: enc.iv ?? Self.mediaSequenceIV(ref.mediaSequence)
-                        ) else {
-                            return (idx, nil)
-                        }
-                        return (idx, decrypted)
-                    }
-                    return (idx, raw)
+                    )
+                    return (idx, data)
                 }
+            }
+
+            var nextIndex = 0
+            let initialBatch = min(Self.maxConcurrentSegmentFetches, segmentCount)
+            for _ in 0..<initialBatch {
+                enqueue(nextIndex, into: &group)
+                nextIndex += 1
             }
 
             while let (idx, data) = await group.next() {
@@ -749,31 +841,8 @@ final class WebBrowserWaveformService: @unchecked Sendable {
                 segmentDatas[idx] = data
 
                 if nextIndex < segmentCount {
-                    let nextIdx = nextIndex
+                    enqueue(nextIndex, into: &group)
                     nextIndex += 1
-                    let ref = plan.segments[nextIdx]
-                    group.addTask {
-                        guard let raw = await self.fetchSegment(
-                            ref,
-                            baseHeaders: headers,
-                            manifestURL: manifestURL,
-                            budget: budget,
-                            fetcher: fetcher
-                        ) else {
-                            return (nextIdx, nil)
-                        }
-                        if let enc = ref.encryption, let key = keySnapshot[enc.keyURL] {
-                            guard let decrypted = Self.decryptAES128CBC(
-                                data: raw,
-                                key: key,
-                                iv: enc.iv ?? Self.mediaSequenceIV(ref.mediaSequence)
-                            ) else {
-                                return (nextIdx, nil)
-                            }
-                            return (nextIdx, decrypted)
-                        }
-                        return (nextIdx, raw)
-                    }
                 }
             }
             return true
@@ -783,10 +852,27 @@ final class WebBrowserWaveformService: @unchecked Sendable {
         let orderedSegments = segmentDatas.compactMap { $0 }
         guard orderedSegments.count == segmentCount else { return nil }
 
-        guard let decoded = try? InMemoryAudioDecoder.decodeSegments(
-            initSegment: initData,
-            segments: orderedSegments
-        ) else {
+        let decodedAudio: InMemoryAudioDecoder.DecodedAudio?
+        if usesPerSegmentMaps {
+            // Consecutive runs of segments sharing one map decode together with that map.
+            var groups: [(initSegment: Data?, segments: [Data])] = []
+            var currentMapIndex: Int?
+            for (idx, segment) in plan.segments.enumerated() {
+                let mapIndex = segment.mapSegment.flatMap { uniqueMaps.firstIndex(of: $0) }
+                if groups.isEmpty || mapIndex != currentMapIndex {
+                    groups.append((initSegment: mapIndex.map { mapDatas[$0] }, segments: []))
+                    currentMapIndex = mapIndex
+                }
+                groups[groups.count - 1].segments.append(orderedSegments[idx])
+            }
+            decodedAudio = try? InMemoryAudioDecoder.decodeSegmentGroups(groups)
+        } else {
+            decodedAudio = try? InMemoryAudioDecoder.decodeSegments(
+                initSegment: initData,
+                segments: orderedSegments
+            )
+        }
+        guard let decoded = decodedAudio else {
             return nil
         }
 
@@ -797,6 +883,33 @@ final class WebBrowserWaveformService: @unchecked Sendable {
             from: decoded.samples,
             duration: decoded.duration,
             targetSampleCount: targetSampleCount
+        )
+    }
+
+    /// Fetches one segment (or init section) and applies AES-128-CBC when it is encrypted.
+    private func fetchDecryptedSegment(
+        _ ref: MediaSegmentReference,
+        keys: [URL: Data],
+        baseHeaders: [String: String],
+        manifestURL: URL,
+        budget: ByteBudget,
+        fetcher: WebBrowserInMemoryFetcher
+    ) async -> Data? {
+        guard let raw = await fetchSegment(
+            ref,
+            baseHeaders: baseHeaders,
+            manifestURL: manifestURL,
+            budget: budget,
+            fetcher: fetcher
+        ) else {
+            return nil
+        }
+        guard let enc = ref.encryption else { return raw }
+        guard let key = keys[enc.keyURL] else { return nil }
+        return Self.decryptAES128CBC(
+            data: raw,
+            key: key,
+            iv: enc.iv ?? Self.mediaSequenceIV(ref.mediaSequence)
         )
     }
 
@@ -830,9 +943,12 @@ final class WebBrowserWaveformService: @unchecked Sendable {
 
         let payload: Data
         if let byteRange = ref.byteRange {
-            if response.statusCode == 206 {
+            switch response.statusCode {
+            case 206:
+                guard Self.isExactPartialResponse(response, for: byteRange) else { return nil }
                 payload = response.data
-            } else if response.statusCode == 200 {
+            case 200:
+                // Server ignored `Range`: slice the requested window out of the full body.
                 let (end64, overflow) = byteRange.offset.addingReportingOverflow(byteRange.length)
                 guard !overflow,
                       byteRange.offset >= 0,
@@ -844,13 +960,11 @@ final class WebBrowserWaveformService: @unchecked Sendable {
                 let startIndex = response.data.index(response.data.startIndex, offsetBy: start)
                 let endIndex = response.data.index(response.data.startIndex, offsetBy: end)
                 payload = Data(response.data[startIndex..<endIndex])
-            } else {
+            default:
                 return nil
             }
         } else {
-            guard response.statusCode == 200 || response.statusCode == 206 else {
-                return nil
-            }
+            guard Self.isCompleteResourceResponse(response) else { return nil }
             payload = response.data
         }
 
@@ -858,6 +972,40 @@ final class WebBrowserWaveformService: @unchecked Sendable {
             return nil
         }
         return payload
+    }
+
+    /// A `206` must carry exactly the requested window: the body length has to match the requested
+    /// length, and a `Content-Range` header (when sent) must start at the requested offset.
+    static func isExactPartialResponse(
+        _ response: WebBrowserInMemoryFetchResponse,
+        for byteRange: MediaByteRange
+    ) -> Bool {
+        guard response.statusCode == 206,
+              Int64(response.data.count) == byteRange.length else {
+            return false
+        }
+        guard let rawContentRange = response.contentRange else { return true }
+        guard let contentRange = HTTPContentRange(headerValue: rawContentRange) else { return false }
+        return contentRange.start == byteRange.offset && contentRange.length == byteRange.length
+    }
+
+    /// Whether an un-ranged request got the whole resource: a `200`, or a `206` whose
+    /// `Content-Range` spans the full declared size.
+    static func isCompleteResourceResponse(_ response: WebBrowserInMemoryFetchResponse) -> Bool {
+        switch response.statusCode {
+        case 200:
+            return true
+        case 206:
+            guard let contentRange = HTTPContentRange(headerValue: response.contentRange),
+                  let total = contentRange.total else {
+                return false
+            }
+            return contentRange.start == 0
+                && contentRange.end + 1 == total
+                && Int64(response.data.count) == total
+        default:
+            return false
+        }
     }
 
     // MARK: - Strategy B-2: Direct HTTP(S) Media URL
@@ -882,6 +1030,7 @@ final class WebBrowserWaveformService: @unchecked Sendable {
         let headers = ["Referer": referer.absoluteString]
         guard let response = await fetcher(url, headers, Self.maxDirectMediaPayloadBytes),
               !response.data.isEmpty,
+              Self.isCompleteResourceResponse(response),
               !Task.isCancelled else {
             return nil
         }
@@ -906,18 +1055,24 @@ final class WebBrowserWaveformService: @unchecked Sendable {
 
     // MARK: - Strategy A: Bundled yt-dlp Audio-Only Stdout Pipe
 
+    /// Restricts every format alternative to plain single-file HTTP(S). yt-dlp's fragment
+    /// downloaders (DASH/HLS/ISM) stage `-FragN` files on disk even with `--output -`, which would
+    /// break the zero-disk guarantee, so fragmented formats are never selected here.
+    static let ytDLPStreamingProtocolFilter = "[protocol^=http][protocol!*=dash]"
+
     static func makeYTDLPArguments(pageURL: URL, tools: WebVideoToolPaths, maxBytes: Int) -> [String] {
         let maxMB = max(1, maxBytes / (1024 * 1024))
+        let streamable = ytDLPStreamingProtocolFilter
         // Prefer lowest-bitrate fullband Opus first (tiny ~3-4 MB for 10 min, clean 3-band FFT),
         // then any audio-only stream without video, with a bounded fallback for generic extractors
         // that only expose muxed or unknown-codec streams (still capped by --max-filesize & RAM).
         let audioFormat = [
-            "worstaudio[vcodec=none][acodec^=opus]",
-            "worstaudio[vcodec=none][acodec!=none]",
-            "bestaudio[vcodec=none][abr<=96]",
-            "bestaudio[vcodec=none]",
-            "worst[acodec!=none][filesize<=\(maxMB)M]",
-            "best[vcodec=unknown][acodec=unknown]"
+            "worstaudio[vcodec=none][acodec^=opus]\(streamable)",
+            "worstaudio[vcodec=none][acodec!=none]\(streamable)",
+            "bestaudio[vcodec=none][abr<=96]\(streamable)",
+            "bestaudio[vcodec=none]\(streamable)",
+            "worst[acodec!=none][filesize<=\(maxMB)M]\(streamable)",
+            "best[vcodec=unknown][acodec=unknown]\(streamable)"
         ].joined(separator: "/")
 
         return [
@@ -928,6 +1083,7 @@ final class WebBrowserWaveformService: @unchecked Sendable {
             "--no-color",
             "--no-cache-dir",
             "--no-part",
+            "--no-update",
             "--quiet",
             "--no-warnings",
             "--socket-timeout", "15",
@@ -940,31 +1096,66 @@ final class WebBrowserWaveformService: @unchecked Sendable {
         ]
     }
 
+    /// A root-owned, read-only directory: used as the child's working directory and cache roots so
+    /// any stray relative or cache write from yt-dlp or its Deno runtime fails instead of landing on disk.
+    static let readOnlyScratchDirectory = URL(fileURLWithPath: "/var/empty", isDirectory: true)
+
+    static func makeYTDLPEnvironment(base: [String: String]) -> [String: String] {
+        var environment = base
+        let readOnlyPath = readOnlyScratchDirectory.path
+        environment["DENO_DIR"] = readOnlyPath
+        environment["XDG_CACHE_HOME"] = readOnlyPath
+        environment["DENO_NO_UPDATE_CHECK"] = "1"
+        environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        return environment
+    }
+
     private static func defaultYTDLPFetcher(pageURL: URL, maxBytes: Int) async -> Data? {
         guard !Task.isCancelled,
               let tools = try? WebVideoToolLocator.bundledTools() else {
             return nil
         }
         let args = makeYTDLPArguments(pageURL: pageURL, tools: tools, maxBytes: maxBytes)
+        var isDirectory: ObjCBool = false
+        let readOnlyDirectory = FileManager.default.fileExists(
+            atPath: readOnlyScratchDirectory.path,
+            isDirectory: &isDirectory
+        ) && isDirectory.boolValue ? readOnlyScratchDirectory : nil
         return await runProcessStdoutInMemory(
             executableURL: tools.ytDLP,
             arguments: args,
-            maxBytes: maxBytes
+            maxBytes: maxBytes,
+            environment: makeYTDLPEnvironment(base: ProcessInfo.processInfo.environment),
+            currentDirectoryURL: readOnlyDirectory
         )
     }
 
     /// Runs a subprocess and captures stdout purely into RAM up to `maxBytes`.
-    /// Immediately terminates the subprocess on overflow, wall-clock timeout, or task cancellation.
+    ///
+    /// The child runs in its own process group (Foundation's `Process` makes it the group leader),
+    /// and every stop signal targets that whole group so helpers it spawned (e.g. Deno) die with it.
+    /// On overflow, wall-clock timeout, or task cancellation the group gets SIGTERM, then SIGKILL.
+    /// If descendants keep the stdout pipe open after the leader exits, the group is killed after
+    /// `pipeDrainGraceSeconds` and the call returns nil rather than waiting for EOF indefinitely.
     static func runProcessStdoutInMemory(
         executableURL: URL,
         arguments: [String],
         maxBytes: Int,
-        timeoutSeconds: Double = 45.0
+        timeoutSeconds: Double = 45.0,
+        environment: [String: String]? = nil,
+        currentDirectoryURL: URL? = nil,
+        pipeDrainGraceSeconds: Double = 3.0
     ) async -> Data? {
         let process = Process()
         process.executableURL = executableURL
         process.arguments = arguments
         process.standardInput = FileHandle.nullDevice
+        if let environment {
+            process.environment = environment
+        }
+        if let currentDirectoryURL {
+            process.currentDirectoryURL = currentDirectoryURL
+        }
 
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
@@ -979,27 +1170,38 @@ final class WebBrowserWaveformService: @unchecked Sendable {
             var timedOut = false
             var hasStarted = false
             var hasExited = false
+            var exitStatus: Int32 = -1
             var shouldTerminate = false
             var terminateSent = false
+            var resumed = false
             var pid: pid_t = 0
             var timeoutWorkItem: DispatchWorkItem?
             var killWorkItem: DispatchWorkItem?
         }
         let box = Box()
 
+        // Must be called with `box.lock` held. Signals the child's whole process group.
+        func signalProcessGroupLocked(_ signal: Int32) {
+            let pid = box.pid
+            guard box.hasStarted, pid > 0 else { return }
+            if kill(-pid, signal) != 0, !box.hasExited {
+                kill(pid, signal)
+            }
+        }
+
         // Must be called with `box.lock` held.
         func scheduleTerminateLocked() {
             box.shouldTerminate = true
-            guard box.hasStarted, !box.hasExited, !box.terminateSent else { return }
+            guard box.hasStarted, !box.resumed, !box.terminateSent else { return }
             box.terminateSent = true
-            let targetPID = box.pid
-            process.terminate()
+            signalProcessGroupLocked(SIGTERM)
             let killItem = DispatchWorkItem {
                 box.lock.lock()
-                let shouldForceKill = box.hasStarted && !box.hasExited && targetPID > 0 && process.isRunning
                 box.killWorkItem = nil
-                if shouldForceKill {
-                    kill(targetPID, SIGKILL)
+                // Escalate while the call is unfinished: either the leader is still running or
+                // a descendant is still holding the output pipe open.
+                if !box.resumed {
+                    signalProcessGroupLocked(SIGKILL)
                 }
                 box.lock.unlock()
             }
@@ -1012,28 +1214,58 @@ final class WebBrowserWaveformService: @unchecked Sendable {
             return await withCheckedContinuation { continuation in
                 let drainGroup = DispatchGroup()
 
-                process.terminationHandler = { proc in
+                // Resumes the continuation exactly once. `drained` means both pipes reached EOF.
+                @Sendable func resumeOnce(drained: Bool) {
                     box.lock.lock()
-                    box.hasExited = true
+                    guard !box.resumed else {
+                        box.lock.unlock()
+                        return
+                    }
+                    box.resumed = true
                     box.timeoutWorkItem?.cancel()
                     box.timeoutWorkItem = nil
                     box.killWorkItem?.cancel()
                     box.killWorkItem = nil
+                    let ok = drained
+                        && box.exitStatus == 0
+                        && !box.overflowed
+                        && !box.cancelled
+                        && !box.timedOut
+                        && !box.data.isEmpty
+                    let result: Data? = ok ? box.data : nil
+                    box.data = Data()
+                    box.lock.unlock()
+                    continuation.resume(returning: result)
+                }
+
+                process.terminationHandler = { proc in
+                    box.lock.lock()
+                    box.hasExited = true
+                    box.exitStatus = proc.terminationReason == .exit ? proc.terminationStatus : -1
+                    box.timeoutWorkItem?.cancel()
+                    box.timeoutWorkItem = nil
                     box.lock.unlock()
 
                     drainGroup.notify(queue: .global(qos: .utility)) {
                         try? stdoutPipe.fileHandleForReading.close()
                         try? stderrPipe.fileHandleForReading.close()
+                        resumeOnce(drained: true)
+                    }
+
+                    // Bounded pipe cleanup: kill lingering descendants that inherited the pipes,
+                    // then stop waiting for EOF altogether.
+                    let grace = pipeDrainGraceSeconds.isFinite ? max(0.1, pipeDrainGraceSeconds) : 3.0
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + grace) {
                         box.lock.lock()
-                        let ok = proc.terminationStatus == 0
-                            && !box.overflowed
-                            && !box.cancelled
-                            && !box.timedOut
-                            && !box.data.isEmpty
-                        let result: Data? = ok ? box.data : nil
-                        box.data.removeAll(keepingCapacity: false)
+                        let pending = !box.resumed
+                        if pending {
+                            signalProcessGroupLocked(SIGKILL)
+                        }
                         box.lock.unlock()
-                        continuation.resume(returning: result)
+                        guard pending else { return }
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.0) {
+                            resumeOnce(drained: false)
+                        }
                     }
                 }
 
@@ -1078,6 +1310,9 @@ final class WebBrowserWaveformService: @unchecked Sendable {
                     try? stderrPipe.fileHandleForWriting.close()
                     try? stdoutPipe.fileHandleForReading.close()
                     try? stderrPipe.fileHandleForReading.close()
+                    box.lock.lock()
+                    box.resumed = true
+                    box.lock.unlock()
                     continuation.resume(returning: nil)
                     return
                 }
@@ -1091,11 +1326,13 @@ final class WebBrowserWaveformService: @unchecked Sendable {
                     let reader = stdoutPipe.fileHandleForReading
                     while let chunk = (try? reader.read(upToCount: 64 * 1024)), !chunk.isEmpty {
                         box.lock.lock()
-                        if box.cancelled || box.overflowed || box.timedOut {
+                        if box.resumed {
+                            // The call already gave up; discard anything a lingering child writes.
+                        } else if box.cancelled || box.overflowed || box.timedOut {
                             scheduleTerminateLocked()
                         } else if box.data.count + chunk.count > maxBytes {
                             box.overflowed = true
-                            box.data.removeAll(keepingCapacity: false)
+                            box.data = Data()
                             scheduleTerminateLocked()
                         } else {
                             box.data.append(chunk)
@@ -1222,9 +1459,17 @@ final class WebBrowserWaveformService: @unchecked Sendable {
         return value
     }
 
-    private func storeCache(_ waveform: WaveformData, for key: CacheKey) {
+    private func currentCacheGeneration() -> UInt64 {
         cacheLock.lock()
         defer { cacheLock.unlock() }
+        return cacheGeneration
+    }
+
+    private func storeCache(_ waveform: WaveformData, for key: CacheKey, generation: UInt64) {
+        cacheLock.lock()
+        defer { cacheLock.unlock() }
+        // A clear happened while this analysis ran: its result belongs to the cleared session.
+        guard generation == cacheGeneration else { return }
         cache[key] = waveform
         if let idx = cacheOrder.firstIndex(of: key) {
             cacheOrder.remove(at: idx)

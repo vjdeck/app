@@ -15,6 +15,7 @@ extension VJDeckCEFTabController: WebBrowserPageController {
 
     func fetchInMemory(
         url: URL,
+        pageOriginURL: URL?,
         headers: [String: String],
         maxBytes: Int
     ) async -> WebBrowserInMemoryFetchResponse? {
@@ -25,6 +26,7 @@ extension VJDeckCEFTabController: WebBrowserPageController {
         }
         let box = TokenBox()
         let urlString = url.absoluteString
+        let pageOriginString = pageOriginURL?.absoluteString
         let limit = UInt(max(0, maxBytes))
 
         return await withTaskCancellationHandler {
@@ -34,9 +36,7 @@ extension VJDeckCEFTabController: WebBrowserPageController {
                         continuation.resume(returning: nil)
                         return
                     }
-                    box.lock.lock()
-                    let alreadyCancelled = box.cancelled
-                    box.lock.unlock()
+                    let alreadyCancelled = box.lock.withLock { box.cancelled }
                     if alreadyCancelled {
                         continuation.resume(returning: nil)
                         return
@@ -44,14 +44,18 @@ extension VJDeckCEFTabController: WebBrowserPageController {
 
                     let token = self.fetch(
                         inMemoryURL: urlString,
+                        pageOriginURL: pageOriginString,
                         headers: headers,
-                        maxBytes: limit
-                    ) { data, statusCode, mimeType, expectedTotalBytes in
+                        maxBytes: limit,
+                        timeoutSeconds: WebBrowserWaveformService.inMemoryFetchTimeoutSeconds(forMaxBytes: maxBytes)
+                    ) { data, statusCode, mimeType, finalURL, contentRange, expectedTotalBytes in
                         if let data {
                             continuation.resume(returning: WebBrowserInMemoryFetchResponse(
                                 data: data,
                                 statusCode: statusCode,
                                 mimeType: mimeType,
+                                finalURL: finalURL.flatMap(URL.init(string:)),
+                                contentRange: contentRange,
                                 expectedTotalBytes: expectedTotalBytes
                             ))
                         } else {
@@ -59,11 +63,10 @@ extension VJDeckCEFTabController: WebBrowserPageController {
                         }
                     }
 
-                    var shouldCancelNow = false
-                    box.lock.lock()
-                    box.token = token
-                    shouldCancelNow = box.cancelled && token != nil
-                    box.lock.unlock()
+                    let shouldCancelNow = box.lock.withLock {
+                        box.token = token
+                        return box.cancelled && token != nil
+                    }
                     if shouldCancelNow, let token {
                         self.cancel(inMemoryFetch: token)
                     }

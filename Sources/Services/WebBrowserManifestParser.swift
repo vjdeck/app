@@ -6,7 +6,26 @@ struct MediaByteRange: Equatable, Sendable {
     let length: Int64
 
     var headerValue: String {
-        "bytes=\(offset)-\(offset + length - 1)"
+        let safeOffset = max(Int64(0), offset)
+        let safeLength = max(Int64(1), length)
+        let (end, overflow) = safeOffset.addingReportingOverflow(safeLength - 1)
+        return "bytes=\(safeOffset)-\(overflow ? Int64.max : end)"
+    }
+}
+
+struct MediaMapSegment: Equatable, Sendable {
+    let url: URL
+    let byteRange: MediaByteRange?
+    let encryption: HLSEncryptionKey?
+    let mediaSequence: Int
+
+    var asSegmentReference: MediaSegmentReference {
+        MediaSegmentReference(
+            url: url,
+            byteRange: byteRange,
+            encryption: encryption,
+            mediaSequence: mediaSequence
+        )
     }
 }
 
@@ -15,17 +34,20 @@ struct MediaSegmentReference: Equatable, Sendable {
     let byteRange: MediaByteRange?
     let encryption: HLSEncryptionKey?
     let mediaSequence: Int
+    let mapSegment: MediaMapSegment?
 
     init(
         url: URL,
         byteRange: MediaByteRange? = nil,
         encryption: HLSEncryptionKey? = nil,
-        mediaSequence: Int = 0
+        mediaSequence: Int = 0,
+        mapSegment: MediaMapSegment? = nil
     ) {
         self.url = url
         self.byteRange = byteRange
         self.encryption = encryption
         self.mediaSequence = mediaSequence
+        self.mapSegment = mapSegment
     }
 }
 
@@ -184,10 +206,11 @@ enum HLSManifestParser {
         var mediaSequence = 0
         var segmentIndex = 0
         var totalDuration: Double = 0
-        var initSegment: MediaSegmentReference?
+        var activeMapSegment: MediaMapSegment?
         var segments: [MediaSegmentReference] = []
         var currentEncryption: HLSEncryptionKey?
-        var pendingByteRange: MediaByteRange?
+        var pendingByteRangeSpec: (length: Int64, explicitOffset: Int64?)?
+        var lastByteRangeURL: URL?
         var lastByteRangeEnd: Int64 = 0
         var sawExtInf = false
 
@@ -231,23 +254,36 @@ enum HLSManifestParser {
                     return .drmProtected
                 }
             } else if line.hasPrefix("#EXT-X-MAP:") {
-                let attrs = parseAttributeList(String(line.dropFirst("#EXT-X-MAP:".count)))
-                if let uri = attrs["URI"],
-                   let resolved = URL(string: uri, relativeTo: baseURL)?.absoluteURL {
-                    let mapRange = attrs["BYTERANGE"].flatMap { parseByteRange($0, previousEnd: 0) }
-                    initSegment = MediaSegmentReference(
-                        url: resolved,
-                        byteRange: mapRange,
-                        encryption: currentEncryption,
-                        mediaSequence: mediaSequence
-                    )
+                // RFC 8216 §4.3.2.5 requires an explicit IV when a Media Initialization Section is encrypted.
+                if let encryption = currentEncryption, encryption.iv == nil {
+                    return .invalid
                 }
+                let attrs = parseAttributeList(String(line.dropFirst("#EXT-X-MAP:".count)))
+                guard let uri = attrs["URI"], !uri.isEmpty,
+                      let resolved = URL(string: uri, relativeTo: baseURL)?.absoluteURL else {
+                    return .invalid
+                }
+                let mapRange: MediaByteRange?
+                if let rawRange = attrs["BYTERANGE"] {
+                    guard let parsedRange = parseByteRange(rawRange, previousEnd: 0) else {
+                        return .invalid
+                    }
+                    mapRange = parsedRange
+                } else {
+                    mapRange = nil
+                }
+                activeMapSegment = MediaMapSegment(
+                    url: resolved,
+                    byteRange: mapRange,
+                    encryption: currentEncryption,
+                    mediaSequence: mediaSequence
+                )
             } else if line.hasPrefix("#EXT-X-BYTERANGE:") {
                 let spec = String(line.dropFirst("#EXT-X-BYTERANGE:".count))
-                if let range = parseByteRange(spec, previousEnd: lastByteRangeEnd) {
-                    pendingByteRange = range
-                    lastByteRangeEnd = range.offset + range.length
+                guard let parsedSpec = parseByteRangeSpec(spec) else {
+                    return .invalid
                 }
+                pendingByteRangeSpec = parsedSpec
             } else if line.hasPrefix("#EXTINF:") {
                 let body = line.dropFirst("#EXTINF:".count)
                 let numPart = body.split(separator: ",", maxSplits: 1).first.map(String.init) ?? ""
@@ -257,16 +293,43 @@ enum HLSManifestParser {
                 sawExtInf = true
             } else if !line.hasPrefix("#") && sawExtInf {
                 sawExtInf = false
-                let range = pendingByteRange
-                pendingByteRange = nil
-                let seq = mediaSequence + segmentIndex
+                let byteRangeSpec = pendingByteRangeSpec
+                pendingByteRangeSpec = nil
+                let (seq, seqOverflow) = mediaSequence.addingReportingOverflow(segmentIndex)
+                guard !seqOverflow else { return .invalid }
                 segmentIndex += 1
-                guard let resolved = URL(string: line, relativeTo: baseURL)?.absoluteURL else { continue }
+                guard let resolved = URL(string: line, relativeTo: baseURL)?.absoluteURL else {
+                    return .invalid
+                }
+                let range: MediaByteRange?
+                if let spec = byteRangeSpec {
+                    let offset: Int64
+                    if let explicitOffset = spec.explicitOffset {
+                        offset = explicitOffset
+                    } else {
+                        // RFC 8216 §4.3.2.2: implicit byte-range requires continuity on the exact same resource URI.
+                        guard lastByteRangeURL == resolved else {
+                            return .invalid
+                        }
+                        offset = lastByteRangeEnd
+                    }
+                    let (end, endOverflow) = offset.addingReportingOverflow(spec.length)
+                    guard offset >= 0, !endOverflow else {
+                        return .invalid
+                    }
+                    range = MediaByteRange(offset: offset, length: spec.length)
+                    lastByteRangeURL = resolved
+                    lastByteRangeEnd = end
+                } else {
+                    range = nil
+                    lastByteRangeURL = nil
+                }
                 segments.append(MediaSegmentReference(
                     url: resolved,
                     byteRange: range,
                     encryption: currentEncryption,
-                    mediaSequence: seq
+                    mediaSequence: seq,
+                    mapSegment: activeMapSegment
                 ))
             }
         }
@@ -275,11 +338,18 @@ enum HLSManifestParser {
         if !hasEndList && !isVOD {
             return .liveUnsupported
         }
+        let sharedInitSegment: MediaSegmentReference?
+        if let firstMap = segments.first?.mapSegment,
+           segments.allSatisfy({ $0.mapSegment == firstMap }) {
+            sharedInitSegment = firstMap.asSegmentReference
+        } else {
+            sharedInitSegment = nil
+        }
         return .media(ResolvedStreamPlan(
             isAudioOnly: false,
             estimatedBandwidthBps: nil,
-            declaredDuration: totalDuration > 0 ? totalDuration : nil,
-            initSegment: initSegment,
+            declaredDuration: totalDuration.isFinite && totalDuration > 0 ? totalDuration : nil,
+            initSegment: sharedInitSegment,
             segments: segments
         ))
     }
@@ -323,16 +393,34 @@ enum HLSManifestParser {
         return result
     }
 
-    private static func parseByteRange(_ spec: String, previousEnd: Int64) -> MediaByteRange? {
-        let parts = spec.split(separator: "@", maxSplits: 1)
-        guard let length = Int64(parts[0]), length > 0 else { return nil }
-        let offset: Int64
-        if parts.count == 2, let parsedOffset = Int64(parts[1]), parsedOffset >= 0 {
-            offset = parsedOffset
-        } else {
-            offset = previousEnd
+    private static func parseByteRangeSpec(_ spec: String) -> (length: Int64, explicitOffset: Int64?)? {
+        let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let first = parts.first,
+              let length = Int64(first),
+              length > 0 else {
+            return nil
         }
-        return MediaByteRange(offset: offset, length: length)
+        if parts.count == 2 {
+            guard let parsedOffset = Int64(parts[1]),
+                  parsedOffset >= 0,
+                  !parsedOffset.addingReportingOverflow(length).overflow else {
+                return nil
+            }
+            return (length: length, explicitOffset: parsedOffset)
+        }
+        return (length: length, explicitOffset: nil)
+    }
+
+    private static func parseByteRange(_ spec: String, previousEnd: Int64) -> MediaByteRange? {
+        guard let parsed = parseByteRangeSpec(spec) else { return nil }
+        let offset = parsed.explicitOffset ?? previousEnd
+        guard offset >= 0,
+              !offset.addingReportingOverflow(parsed.length).overflow else {
+            return nil
+        }
+        return MediaByteRange(offset: offset, length: parsed.length)
     }
 
     private static func parseHexIV(_ raw: String) -> Data? {
@@ -397,7 +485,7 @@ enum DASHManifestParser {
             default: return nil
             }
         }
-        return matchedAny && total > 0 ? total : nil
+        return matchedAny && total.isFinite && total > 0 ? total : nil
     }
 
     private final class MPDXMLDelegate: NSObject, XMLParserDelegate {
@@ -616,6 +704,7 @@ enum DASHManifestParser {
         func buildResult() -> DASHParseResult {
             guard isValidMPD else { return .invalid }
             if isDynamic { return .liveUnsupported }
+            if periodCount > 1 { return .invalid }
 
             let totalDuration = presentationDuration ?? periodDuration
 
@@ -696,7 +785,10 @@ enum DASHManifestParser {
                     var segNumber = startNumber
                     var totalTicks: Int64 = 0
                     for (entryIndex, entry) in tmpl.timeline.enumerated() {
-                        if let t = entry.t { currentTime = t }
+                        if let t = entry.t {
+                            guard t >= 0 else { return nil }
+                            currentTime = t
+                        }
                         let repeats: Int
                         if entry.r < 0 {
                             if entryIndex + 1 < tmpl.timeline.count {
@@ -704,19 +796,24 @@ enum DASHManifestParser {
                                       nextT > currentTime else {
                                     return nil
                                 }
-                                let repeats64 = max(0, (nextT - currentTime) / entry.d - 1)
-                                guard repeats64 < 2_000 else { return nil }
-                                repeats = Int(repeats64)
+                                let (delta, deltaOverflow) = nextT.subtractingReportingOverflow(currentTime)
+                                guard !deltaOverflow, delta > 0 else { return nil }
+                                let segCount = (delta - 1) / entry.d + 1
+                                guard segCount >= 1, segCount <= 2_000 else { return nil }
+                                repeats = Int(segCount - 1)
                             } else {
-                                guard let totalDuration, totalDuration > 0, timescale > 0 else {
+                                guard let totalDuration, totalDuration.isFinite, totalDuration > 0, timescale > 0 else {
                                     return nil
                                 }
-                                let rawEndTicks = (totalDuration * Double(timescale)).rounded()
-                                guard rawEndTicks.isFinite, rawEndTicks < Double(Int64.max) else {
+                                let endTicksDouble = totalDuration * Double(timescale)
+                                guard endTicksDouble.isFinite,
+                                      endTicksDouble > 0,
+                                      endTicksDouble <= Double(Int64.max / 2) else {
                                     return nil
                                 }
-                                let endTicks = Int64(rawEndTicks)
-                                let remainingTicks = endTicks - currentTime
+                                let endTicks = Int64(endTicksDouble.rounded())
+                                let (remainingTicks, remOverflow) = endTicks.subtractingReportingOverflow(currentTime)
+                                guard !remOverflow else { return nil }
                                 let count64: Int64
                                 if remainingTicks <= 0 {
                                     count64 = 1
@@ -742,22 +839,30 @@ enum DASHManifestParser {
                             if let url = URL(string: expanded, relativeTo: resolvedBase)?.absoluteURL {
                                 segments.append(MediaSegmentReference(url: url, mediaSequence: segNumber))
                             }
-                            currentTime += entry.d
-                            totalTicks += entry.d
-                            segNumber += 1
                             if segments.count > 2_000 { return nil }
+                            let (nextTime, timeOverflow) = currentTime.addingReportingOverflow(entry.d)
+                            let (nextTotalTicks, ticksOverflow) = totalTicks.addingReportingOverflow(entry.d)
+                            let (nextSegNumber, numOverflow) = segNumber.addingReportingOverflow(1)
+                            guard !timeOverflow, !ticksOverflow, !numOverflow else { return nil }
+                            currentTime = nextTime
+                            totalTicks = nextTotalTicks
+                            segNumber = nextSegNumber
                         }
                     }
                     if timescale > 0 && totalTicks > 0 {
                         computedDuration = Double(totalTicks) / Double(timescale)
                     }
-                } else if let segDur = tmpl.duration, segDur > 0, timescale > 0, let totalDuration, totalDuration > 0 {
+                } else if let segDur = tmpl.duration, segDur > 0, timescale > 0, let totalDuration, totalDuration.isFinite, totalDuration > 0 {
                     let segSeconds = Double(segDur) / Double(timescale)
-                    let count = Int(ceil(totalDuration / segSeconds))
+                    guard segSeconds.isFinite, segSeconds > 0 else { return nil }
+                    let rawCount = totalDuration / segSeconds
+                    guard rawCount.isFinite, rawCount > 0, rawCount <= 2_000.0 else { return nil }
+                    let count = Int(ceil(rawCount))
                     guard count > 0, count <= 2_000 else { return nil }
                     for i in 0..<count {
-                        let num = startNumber + i
-                        let time = Int64(i) * segDur
+                        let (num, numOverflow) = startNumber.addingReportingOverflow(i)
+                        let (time, timeOverflow) = Int64(i).multipliedReportingOverflow(by: segDur)
+                        guard !numOverflow, !timeOverflow else { return nil }
                         let expanded = expandTemplate(
                             mediaTemplate,
                             repID: rep.id,
@@ -785,21 +890,37 @@ enum DASHManifestParser {
 
             // 2. SegmentList
             if let list = rep.segmentList ?? set.segmentList, !list.mediaURLs.isEmpty {
+                let initRange: MediaByteRange?
+                if let rawInitRange = list.initializationRange {
+                    guard let parsed = parseDASHRange(rawInitRange) else { return nil }
+                    initRange = parsed
+                } else {
+                    initRange = nil
+                }
                 let initRef: MediaSegmentReference?
                 if let raw = list.initializationURL {
                     if let url = URL(string: raw, relativeTo: resolvedBase)?.absoluteURL {
-                        initRef = MediaSegmentReference(url: url, byteRange: parseDASHRange(list.initializationRange))
+                        initRef = MediaSegmentReference(url: url, byteRange: initRange)
                     } else {
                         initRef = nil
                     }
-                } else if let range = parseDASHRange(list.initializationRange) {
-                    initRef = MediaSegmentReference(url: resolvedBase, byteRange: range)
+                } else if let initRange {
+                    initRef = MediaSegmentReference(url: resolvedBase, byteRange: initRange)
                 } else {
                     initRef = nil
                 }
-                let segments: [MediaSegmentReference] = list.mediaURLs.enumerated().compactMap { idx, item in
-                    guard let url = URL(string: item.url, relativeTo: resolvedBase)?.absoluteURL else { return nil }
-                    return MediaSegmentReference(url: url, byteRange: parseDASHRange(item.range), mediaSequence: idx)
+                var segments: [MediaSegmentReference] = []
+                segments.reserveCapacity(list.mediaURLs.count)
+                for (idx, item) in list.mediaURLs.enumerated() {
+                    guard let url = URL(string: item.url, relativeTo: resolvedBase)?.absoluteURL else { continue }
+                    let segRange: MediaByteRange?
+                    if let rawRange = item.range {
+                        guard let parsed = parseDASHRange(rawRange) else { return nil }
+                        segRange = parsed
+                    } else {
+                        segRange = nil
+                    }
+                    segments.append(MediaSegmentReference(url: url, byteRange: segRange, mediaSequence: idx))
                 }
                 if !segments.isEmpty {
                     return ResolvedStreamPlan(
@@ -942,12 +1063,16 @@ enum DASHManifestParser {
 
         private func parseDASHRange(_ raw: String?) -> MediaByteRange? {
             guard let raw else { return nil }
-            let parts = raw.split(separator: "-", maxSplits: 1)
+            let parts = raw.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
             guard parts.count == 2,
                   let start = Int64(parts[0]),
                   let end = Int64(parts[1]),
                   start >= 0, end >= start else { return nil }
-            return MediaByteRange(offset: start, length: end - start + 1)
+            let (diff, subOverflow) = end.subtractingReportingOverflow(start)
+            guard !subOverflow else { return nil }
+            let (length, addOverflow) = diff.addingReportingOverflow(1)
+            guard !addOverflow, length > 0 else { return nil }
+            return MediaByteRange(offset: start, length: length)
         }
     }
 }

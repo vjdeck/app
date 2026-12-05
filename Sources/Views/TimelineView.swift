@@ -49,6 +49,7 @@ struct ScrollingWaveformView: View {
 
     @State private var currentRate: Float = 1.0
     @State private var scratchStartPosition: Double = 0
+    @State private var scratchVisibleFraction: Double = 0
     @State private var isScratchDragging: Bool = false
     @State private var showHint: Bool = false
     @State private var visibleSamples: Int = UserDefaults.standard.object(forKey: "VJDeck.waveformZoom") as? Int ?? 200
@@ -80,6 +81,7 @@ struct ScrollingWaveformView: View {
             playerViewModel?.endScratch()
         }
         isScratchDragging = false
+        scratchVisibleFraction = 0
         if currentRate != 1.0 {
             currentRate = 1.0
             onRateChange?(1.0)
@@ -270,18 +272,17 @@ struct ScrollingWaveformView: View {
                             if !isScratchDragging {
                                 isScratchDragging = true
                                 scratchStartPosition = playerViewModel?.normalizedPosition ?? 0
+                                if let samples = waveformData?.samples, !samples.isEmpty {
+                                    scratchVisibleFraction = Double(visibleSamples) / Double(samples.count)
+                                } else {
+                                    // No waveform (a routed web video): the strip spans about 10 seconds.
+                                    let duration = playerViewModel?.durationSeconds ?? 0
+                                    scratchVisibleFraction = duration > 0 ? min(1, 10 / duration) : 0
+                                }
                                 playerViewModel?.startScratch()
                             }
-                            let visibleFraction: Double
-                            if let samples = waveformData?.samples, !samples.isEmpty {
-                                visibleFraction = Double(visibleSamples) / Double(samples.count)
-                            } else {
-                                // No waveform (a routed web video): the strip spans about 10 seconds.
-                                let duration = playerViewModel?.durationSeconds ?? 0
-                                visibleFraction = duration > 0 ? min(1, 10 / duration) : 0
-                            }
                             let dragDelta = Double(value.translation.width) / Double(geometry.size.width)
-                            let newPos = max(0, min(1, scratchStartPosition - dragDelta * visibleFraction))
+                            let newPos = max(0, min(1, scratchStartPosition - dragDelta * scratchVisibleFraction))
                             playerViewModel?.scratchSeek(toNormalized: newPos)
                         } else {
                             // Playing: rate change (original behavior)

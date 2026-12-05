@@ -27,6 +27,7 @@ enum InMemoryAudioDecoder {
     private static let ioBufferSize: Int = 32 * 1024
     /// `AVERROR_EOF = -MKTAG('E', 'O', 'F', ' ')`
     private static let averrorEOF: Int32 = -Int32(0x45 | (0x4F << 8) | (0x46 << 16) | (0x20 << 24))
+    private static let averrorEAGAIN: Int32 = -EAGAIN
     private static let avSeekSize: Int32 = 0x10000
 
     private final class MemoryBufferCursor {
@@ -66,6 +67,9 @@ enum InMemoryAudioDecoder {
 
             let readCallback: @convention(c) (UnsafeMutableRawPointer?, UnsafeMutablePointer<UInt8>?, Int32) -> Int32 = {
                 opaquePtr, dstBuf, bufSize in
+                if Task.isCancelled {
+                    return -EINTR
+                }
                 guard let opaquePtr, let dstBuf, bufSize > 0 else {
                     return InMemoryAudioDecoder.averrorEOF
                 }
@@ -102,9 +106,13 @@ enum InMemoryAudioDecoder {
                 case SEEK_SET:
                     target = offset
                 case SEEK_CUR:
-                    target = Int64(cursor.offset) + offset
+                    let (sum, overflow) = Int64(cursor.offset).addingReportingOverflow(offset)
+                    guard !overflow else { return -1 }
+                    target = sum
                 case SEEK_END:
-                    target = size + offset
+                    let (sum, overflow) = size.addingReportingOverflow(offset)
+                    guard !overflow else { return -1 }
+                    target = sum
                 default:
                     return -1
                 }
@@ -136,6 +144,10 @@ enum InMemoryAudioDecoder {
 
             fmtCtx!.pointee.pb = avioCtx
             fmtCtx!.pointee.flags |= AVFMT_FLAG_CUSTOM_IO
+            fmtCtx!.pointee.interrupt_callback = AVIOInterruptCB(
+                callback: { _ in Task.isCancelled ? 1 : 0 },
+                opaque: nil
+            )
 
             let openRet = avformat_open_input(&fmtCtx, nil, nil, nil)
             guard openRet == 0, let openedFmtCtx = fmtCtx else {
@@ -143,6 +155,9 @@ enum InMemoryAudioDecoder {
                 if avioCtx != nil {
                     av_freep(&avioCtx!.pointee.buffer)
                     avio_context_free(&avioCtx)
+                }
+                if Task.isCancelled {
+                    throw DecodeError.cancelled
                 }
                 throw DecodeError.openFailed
             }
@@ -157,7 +172,13 @@ enum InMemoryAudioDecoder {
             }
 
             guard avformat_find_stream_info(openedFmtCtx, nil) >= 0 else {
+                if Task.isCancelled {
+                    throw DecodeError.cancelled
+                }
                 throw DecodeError.openFailed
+            }
+            if Task.isCancelled {
+                throw DecodeError.cancelled
             }
 
             let audioStreamIdx = av_find_best_stream(openedFmtCtx, AVMEDIA_TYPE_AUDIO, -1, -1, nil, 0)
@@ -237,12 +258,19 @@ enum InMemoryAudioDecoder {
                 av_frame_free(&frame)
             }
 
-            let maxSamples = Int(maxDurationSeconds * Double(outputSampleRate))
+            guard maxDurationSeconds.isFinite, maxDurationSeconds > 0 else {
+                throw DecodeError.durationExceeded
+            }
+            let maxSamplesDouble = maxDurationSeconds * Double(outputSampleRate)
+            guard maxSamplesDouble.isFinite, maxSamplesDouble <= Double(Int32.max) else {
+                throw DecodeError.durationExceeded
+            }
+            let maxSamples = Int(maxSamplesDouble)
             var samples = [Float]()
             if openedFmtCtx.pointee.duration > 0 {
                 let estSeconds = min(maxDurationSeconds, Double(openedFmtCtx.pointee.duration) / Double(AV_TIME_BASE))
-                if estSeconds > 0 {
-                    samples.reserveCapacity(Int(estSeconds * Double(outputSampleRate)))
+                if estSeconds.isFinite, estSeconds > 0 {
+                    samples.reserveCapacity(min(maxSamples, Int(estSeconds * Double(outputSampleRate))))
                 }
             }
 
@@ -308,13 +336,40 @@ enum InMemoryAudioDecoder {
 
                 guard let activeSwr = swrCtx else { return }
                 let inSamples = decodedFrame?.pointee.nb_samples ?? 0
+                guard inSamples >= 0, currentInRate > 0 else {
+                    throw DecodeError.resamplerFailed
+                }
                 let delay = swr_get_delay(activeSwr, Int64(currentInRate))
-                let outCapacity = Int(av_rescale_rnd(
-                    delay + Int64(inSamples),
+                guard delay >= 0 else {
+                    throw DecodeError.resamplerFailed
+                }
+                if decodedFrame == nil && delay == 0 {
+                    return
+                }
+                let remainingSamples = maxSamples - samples.count
+                if remainingSamples <= 0 {
+                    throw DecodeError.durationExceeded
+                }
+                let (totalInSamples, totalInOverflow) = delay.addingReportingOverflow(Int64(inSamples))
+                if totalInOverflow {
+                    throw DecodeError.durationExceeded
+                }
+                let scaled = av_rescale_rnd(
+                    totalInSamples,
                     Int64(outputSampleRate),
                     Int64(currentInRate),
                     AV_ROUND_UP
-                )) + 256
+                )
+                guard scaled >= 0 else {
+                    throw DecodeError.resamplerFailed
+                }
+                guard scaled <= Int64(Int32.max) - 256 else {
+                    throw DecodeError.durationExceeded
+                }
+                let outCapacity = Int(scaled) + 256
+                if outCapacity - 65_536 > remainingSamples {
+                    throw DecodeError.durationExceeded
+                }
                 if outCapacity > resampleScratch.count {
                     resampleScratch = [Float](repeating: 0, count: outCapacity)
                 }
@@ -333,9 +388,12 @@ enum InMemoryAudioDecoder {
                     }
                 }
 
+                if converted < 0 {
+                    throw DecodeError.resamplerFailed
+                }
                 if converted > 0 {
                     let count = Int(converted)
-                    if samples.count + count > maxSamples {
+                    if count > remainingSamples {
                         throw DecodeError.durationExceeded
                     }
                     samples.append(contentsOf: resampleScratch[0..<count])
@@ -345,7 +403,15 @@ enum InMemoryAudioDecoder {
             func drainDecoderFrames() throws {
                 while true {
                     let recvRet = avcodec_receive_frame(openedCodecCtx, frm)
-                    if recvRet < 0 { break }
+                    if recvRet < 0 {
+                        if recvRet == Self.averrorEAGAIN || recvRet == Self.averrorEOF {
+                            break
+                        }
+                        if Task.isCancelled {
+                            throw DecodeError.cancelled
+                        }
+                        throw DecodeError.unsupportedCodec
+                    }
                     defer { av_frame_unref(frm) }
                     try appendResampled(from: frm)
                 }
@@ -360,19 +426,35 @@ enum InMemoryAudioDecoder {
                 packetCounter += 1
 
                 let readRet = av_read_frame(openedFmtCtx, pkt)
-                if readRet < 0 { break }
+                if readRet < 0 {
+                    if Task.isCancelled {
+                        throw DecodeError.cancelled
+                    }
+                    if readRet != Self.averrorEOF {
+                        throw DecodeError.openFailed
+                    }
+                    break
+                }
                 defer { av_packet_unref(pkt) }
                 guard pkt.pointee.stream_index == audioStreamIdx else { continue }
 
                 if pkt.pointee.pos >= 0 {
-                    let packetEnd = Int(pkt.pointee.pos) + max(0, Int(pkt.pointee.size))
-                    if packetEnd > maxPacketEndOffset {
-                        maxPacketEndOffset = packetEnd
+                    let (packetEnd64, endOverflow) = pkt.pointee.pos.addingReportingOverflow(Int64(max(0, pkt.pointee.size)))
+                    if !endOverflow, packetEnd64 <= Int64(Int.max) {
+                        let packetEnd = Int(packetEnd64)
+                        if packetEnd > maxPacketEndOffset {
+                            maxPacketEndOffset = packetEnd
+                        }
                     }
                 }
 
-                if avcodec_send_packet(openedCodecCtx, pkt) >= 0 {
+                let sendRet = avcodec_send_packet(openedCodecCtx, pkt)
+                if sendRet >= 0 {
                     try drainDecoderFrames()
+                } else if sendRet != Self.averrorEAGAIN && sendRet != Self.averrorEOF {
+                    if Task.isCancelled {
+                        throw DecodeError.cancelled
+                    }
                 }
             }
 
@@ -431,10 +513,19 @@ enum InMemoryAudioDecoder {
         combined = Data()
 
         // Fallback: decode each segment individually (for standalone container chunks like WebM/MP4).
-        let maxSamples = Int(maxDurationSeconds * Double(outputSampleRate))
+        guard maxDurationSeconds.isFinite, maxDurationSeconds > 0 else {
+            throw DecodeError.durationExceeded
+        }
+        let maxSamplesDouble = maxDurationSeconds * Double(outputSampleRate)
+        guard maxSamplesDouble.isFinite, maxSamplesDouble <= Double(Int32.max) else {
+            throw DecodeError.durationExceeded
+        }
+        let maxSamples = Int(maxSamplesDouble)
         var allSamples = [Float]()
         for seg in nonEmpty {
             if Task.isCancelled { throw DecodeError.cancelled }
+            let remainingSamples = maxSamples - allSamples.count
+            guard remainingSamples > 0 else { throw DecodeError.durationExceeded }
             let chunkData: Data
             if let initSegment, !initSegment.isEmpty {
                 var buf = Data(capacity: initSegment.count + seg.count)
@@ -444,8 +535,69 @@ enum InMemoryAudioDecoder {
             } else {
                 chunkData = seg
             }
-            let part = try decodeMonoPCM(from: chunkData, maxDurationSeconds: maxDurationSeconds)
-            if allSamples.count + part.samples.count > maxSamples {
+            let remainingBudget = min(
+                maxDurationSeconds,
+                Double(remainingSamples) / Double(outputSampleRate) + 0.05
+            )
+            let part = try decodeMonoPCM(from: chunkData, maxDurationSeconds: remainingBudget)
+            if part.samples.count > remainingSamples {
+                throw DecodeError.durationExceeded
+            }
+            allSamples.append(contentsOf: part.samples)
+        }
+
+        guard !allSamples.isEmpty else { throw DecodeError.noSamplesDecoded }
+        return DecodedAudio(
+            samples: allSamples,
+            duration: Double(allSamples.count) / Double(outputSampleRate)
+        )
+    }
+
+    /// Decodes multiple segment groups, each paired with its own optional initialization segment
+    /// (for HLS streams where `#EXT-X-MAP` changes mid-playlist).
+    static func decodeSegmentGroups(
+        _ groups: [(initSegment: Data?, segments: [Data])],
+        maxDurationSeconds: Double = maxDecodedDurationSeconds
+    ) throws -> DecodedAudio {
+        if Task.isCancelled { throw DecodeError.cancelled }
+        let nonEmptyGroups = groups.compactMap { group -> (initSegment: Data?, segments: [Data])? in
+            let segs = group.segments.filter { !$0.isEmpty }
+            return segs.isEmpty ? nil : (group.initSegment, segs)
+        }
+        guard !nonEmptyGroups.isEmpty else { throw DecodeError.emptyInput }
+
+        if nonEmptyGroups.count == 1 {
+            return try decodeSegments(
+                initSegment: nonEmptyGroups[0].initSegment,
+                segments: nonEmptyGroups[0].segments,
+                maxDurationSeconds: maxDurationSeconds
+            )
+        }
+
+        guard maxDurationSeconds.isFinite, maxDurationSeconds > 0 else {
+            throw DecodeError.durationExceeded
+        }
+        let maxSamplesDouble = maxDurationSeconds * Double(outputSampleRate)
+        guard maxSamplesDouble.isFinite, maxSamplesDouble <= Double(Int32.max) else {
+            throw DecodeError.durationExceeded
+        }
+        let maxSamples = Int(maxSamplesDouble)
+        var allSamples = [Float]()
+
+        for group in nonEmptyGroups {
+            if Task.isCancelled { throw DecodeError.cancelled }
+            let remainingSamples = maxSamples - allSamples.count
+            guard remainingSamples > 0 else { throw DecodeError.durationExceeded }
+            let remainingBudget = min(
+                maxDurationSeconds,
+                Double(remainingSamples) / Double(outputSampleRate) + 0.05
+            )
+            let part = try decodeSegments(
+                initSegment: group.initSegment,
+                segments: group.segments,
+                maxDurationSeconds: remainingBudget
+            )
+            if part.samples.count > remainingSamples {
                 throw DecodeError.durationExceeded
             }
             allSamples.append(contentsOf: part.samples)

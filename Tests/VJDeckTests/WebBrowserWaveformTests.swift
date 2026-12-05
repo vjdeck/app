@@ -213,7 +213,7 @@ final class WebBrowserWaveformTests: XCTestCase {
         let vod = """
         #EXTM3U
         #EXT-X-MEDIA-SEQUENCE:10
-        #EXT-X-KEY:METHOD=AES-128,URI="key.bin"
+        #EXT-X-KEY:METHOD=AES-128,URI="key.bin",IV=0x0000000000000000000000000000000A
         #EXT-X-MAP:URI="init.mp4",BYTERANGE="512@0"
         #EXTINF:4.5,
         #EXT-X-BYTERANGE:1000@512
@@ -872,5 +872,572 @@ final class WebBrowserWaveformTests: XCTestCase {
         ], for: tab.id)
         try? await Task.sleep(for: .milliseconds(50))
         XCTAssertNil(deck.browserWaveformData)
+    }
+
+    // MARK: - Review Hardening: Manifest Parsers
+
+    func testHLSParserRejectsMalformedRangesAndSequenceOverflowWithoutTrapping() {
+        let base = URL(string: "https://cdn.example.com/vod/audio.m3u8")!
+        let emptyRange = """
+        #EXTM3U
+        #EXTINF:4.0,
+        #EXT-X-BYTERANGE:
+        seg.ts
+        #EXT-X-ENDLIST
+        """
+        XCTAssertEqual(HLSManifestParser.parse(text: emptyRange, baseURL: base), .invalid)
+
+        let rangeOverflow = """
+        #EXTM3U
+        #EXTINF:4.0,
+        #EXT-X-BYTERANGE:10@9223372036854775800
+        seg.ts
+        #EXT-X-ENDLIST
+        """
+        XCTAssertEqual(HLSManifestParser.parse(text: rangeOverflow, baseURL: base), .invalid)
+
+        let sequenceOverflow = """
+        #EXTM3U
+        #EXT-X-MEDIA-SEQUENCE:9223372036854775807
+        #EXTINF:4.0,
+        a.ts
+        #EXTINF:4.0,
+        b.ts
+        #EXT-X-ENDLIST
+        """
+        XCTAssertEqual(HLSManifestParser.parse(text: sequenceOverflow, baseURL: base), .invalid)
+
+        // RFC 8216 §4.3.2.2: an offset-less BYTERANGE continues only the same resource.
+        let implicitRangeOnOtherURI = """
+        #EXTM3U
+        #EXTINF:4.0,
+        #EXT-X-BYTERANGE:100@0
+        a.ts
+        #EXTINF:4.0,
+        #EXT-X-BYTERANGE:100
+        b.ts
+        #EXT-X-ENDLIST
+        """
+        XCTAssertEqual(HLSManifestParser.parse(text: implicitRangeOnOtherURI, baseURL: base), .invalid)
+
+        // RFC 8216 §4.3.2.5: an AES-128 encrypted EXT-X-MAP needs an explicit IV.
+        let encryptedMapWithoutIV = """
+        #EXTM3U
+        #EXT-X-KEY:METHOD=AES-128,URI="key.bin"
+        #EXT-X-MAP:URI="init.mp4"
+        #EXTINF:4.0,
+        a.m4s
+        #EXT-X-ENDLIST
+        """
+        XCTAssertEqual(HLSManifestParser.parse(text: encryptedMapWithoutIV, baseURL: base), .invalid)
+    }
+
+    func testHLSMapChangeMidPlaylistTagsEachSegmentWithItsOwnInit() {
+        let base = URL(string: "https://cdn.example.com/vod/audio.m3u8")!
+        let switching = """
+        #EXTM3U
+        #EXT-X-MAP:URI="init-a.mp4"
+        #EXTINF:4.0,
+        a1.m4s
+        #EXTINF:4.0,
+        a2.m4s
+        #EXT-X-DISCONTINUITY
+        #EXT-X-MAP:URI="init-b.mp4"
+        #EXTINF:4.0,
+        b1.m4s
+        #EXT-X-ENDLIST
+        """
+        guard case .media(let plan) = HLSManifestParser.parse(text: switching, baseURL: base) else {
+            return XCTFail("Expected VOD media plan")
+        }
+        XCTAssertNil(plan.initSegment, "A playlist-wide init would decode b1 with init-a")
+        XCTAssertEqual(
+            plan.segments.map { $0.mapSegment?.url.lastPathComponent },
+            ["init-a.mp4", "init-a.mp4", "init-b.mp4"]
+        )
+
+        let shared = """
+        #EXTM3U
+        #EXT-X-MAP:URI="init.mp4"
+        #EXTINF:4.0,
+        a1.m4s
+        #EXTINF:4.0,
+        a2.m4s
+        #EXT-X-ENDLIST
+        """
+        guard case .media(let sharedPlan) = HLSManifestParser.parse(text: shared, baseURL: base) else {
+            return XCTFail("Expected VOD media plan")
+        }
+        XCTAssertEqual(sharedPlan.initSegment?.url.lastPathComponent, "init.mp4")
+    }
+
+    func testDASHRejectsMultiPeriodAndOverflowingTemplatesWithoutTrapping() {
+        let base = URL(string: "https://cdn.example.com/dash/manifest.mpd")!
+        let multiPeriod = """
+        <?xml version="1.0"?>
+        <MPD type="static" mediaPresentationDuration="PT16S">
+          <Period id="p1" duration="PT8S">
+            <AdaptationSet mimeType="audio/mp4">
+              <SegmentTemplate timescale="1000" duration="4000" startNumber="1" initialization="init.m4s" media="seg-$Number$.m4s" />
+              <Representation id="a" bandwidth="48000" />
+            </AdaptationSet>
+          </Period>
+          <Period id="p2" duration="PT8S">
+            <AdaptationSet mimeType="audio/mp4">
+              <SegmentTemplate timescale="1000" duration="4000" startNumber="1" initialization="init.m4s" media="seg-$Number$.m4s" />
+              <Representation id="a" bandwidth="48000" />
+            </AdaptationSet>
+          </Period>
+        </MPD>
+        """
+        XCTAssertEqual(DASHManifestParser.parse(data: Data(multiPeriod.utf8), baseURL: base), .invalid)
+
+        // Segment count far beyond the cap must bail out before any Double -> Int conversion.
+        let hugeCount = """
+        <?xml version="1.0"?>
+        <MPD type="static" mediaPresentationDuration="PT2562047788015H">
+          <Period>
+            <AdaptationSet mimeType="audio/mp4">
+              <SegmentTemplate timescale="1000000" duration="1" startNumber="1" initialization="init.m4s" media="seg-$Number$.m4s" />
+              <Representation id="a" bandwidth="48000" />
+            </AdaptationSet>
+          </Period>
+        </MPD>
+        """
+        if case .audioTrack = DASHManifestParser.parse(data: Data(hugeCount.utf8), baseURL: base) {
+            XCTFail("An unbounded SegmentTemplate must not produce a plan")
+        }
+
+        let numberOverflow = """
+        <?xml version="1.0"?>
+        <MPD type="static" mediaPresentationDuration="PT8S">
+          <Period>
+            <AdaptationSet mimeType="audio/mp4">
+              <SegmentTemplate timescale="1000" duration="4000" startNumber="9223372036854775807" initialization="init.m4s" media="seg-$Number$.m4s" />
+              <Representation id="a" bandwidth="48000" />
+            </AdaptationSet>
+          </Period>
+        </MPD>
+        """
+        if case .audioTrack = DASHManifestParser.parse(data: Data(numberOverflow.utf8), baseURL: base) {
+            XCTFail("An overflowing $Number$ must not produce a plan")
+        }
+
+        let rangeOverflow = """
+        <?xml version="1.0"?>
+        <MPD type="static" mediaPresentationDuration="PT8S">
+          <Period>
+            <AdaptationSet mimeType="audio/mp4">
+              <Representation id="a" bandwidth="48000">
+                <SegmentList>
+                  <Initialization sourceURL="init.mp4" range="0-9223372036854775807" />
+                  <SegmentURL media="seg1.m4s" />
+                </SegmentList>
+              </Representation>
+            </AdaptationSet>
+          </Period>
+        </MPD>
+        """
+        if case .audioTrack = DASHManifestParser.parse(data: Data(rangeOverflow.utf8), baseURL: base) {
+            XCTFail("An overflowing byte range must not produce a plan")
+        }
+    }
+
+    // MARK: - Review Hardening: Response Validation
+
+    func testContentRangeParsingAndPartialResponseValidation() {
+        XCTAssertEqual(
+            HTTPContentRange(headerValue: "bytes 100-199/1000"),
+            HTTPContentRange(headerValue: " bytes 100-199/1000 ")
+        )
+        let parsed = HTTPContentRange(headerValue: "bytes 100-199/*")
+        XCTAssertEqual(parsed?.start, 100)
+        XCTAssertEqual(parsed?.length, 100)
+        XCTAssertNil(parsed?.total)
+        XCTAssertNil(HTTPContentRange(headerValue: "bytes */1000"))
+        XCTAssertNil(HTTPContentRange(headerValue: "bytes 200-100/1000"))
+        XCTAssertNil(HTTPContentRange(headerValue: "bytes 0-999/500"))
+        XCTAssertNil(HTTPContentRange(headerValue: "items 0-9/10"))
+
+        let requested = MediaByteRange(offset: 100, length: 100)
+        let body = Data(repeating: 1, count: 100)
+        func response(_ status: Int, _ contentRange: String?, _ data: Data = body) -> WebBrowserInMemoryFetchResponse {
+            WebBrowserInMemoryFetchResponse(
+                data: data,
+                statusCode: status,
+                mimeType: nil,
+                contentRange: contentRange,
+                expectedTotalBytes: 1000
+            )
+        }
+        XCTAssertTrue(WebBrowserWaveformService.isExactPartialResponse(response(206, "bytes 100-199/1000"), for: requested))
+        XCTAssertTrue(WebBrowserWaveformService.isExactPartialResponse(response(206, nil), for: requested))
+        XCTAssertFalse(WebBrowserWaveformService.isExactPartialResponse(response(206, "bytes 0-99/1000"), for: requested))
+        XCTAssertFalse(WebBrowserWaveformService.isExactPartialResponse(response(206, "bytes 100-149/1000"), for: requested))
+        XCTAssertFalse(WebBrowserWaveformService.isExactPartialResponse(
+            response(206, "bytes 100-199/1000", Data(repeating: 1, count: 60)),
+            for: requested
+        ))
+
+        XCTAssertTrue(WebBrowserWaveformService.isCompleteResourceResponse(response(200, nil)))
+        XCTAssertTrue(WebBrowserWaveformService.isCompleteResourceResponse(response(206, "bytes 0-99/100")))
+        XCTAssertFalse(WebBrowserWaveformService.isCompleteResourceResponse(response(206, "bytes 0-99/1000")))
+        XCTAssertFalse(WebBrowserWaveformService.isCompleteResourceResponse(response(206, nil)))
+        XCTAssertFalse(WebBrowserWaveformService.isCompleteResourceResponse(response(404, nil)))
+
+        XCTAssertEqual(WebBrowserWaveformService.inMemoryFetchTimeoutSeconds(forMaxBytes: 0), 15, accuracy: 0.001)
+        XCTAssertEqual(
+            WebBrowserWaveformService.inMemoryFetchTimeoutSeconds(forMaxBytes: WebBrowserWaveformService.maxAudioPayloadBytes),
+            40,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(WebBrowserWaveformService.inMemoryFetchTimeoutSeconds(forMaxBytes: Int.max), 120, accuracy: 0.001)
+    }
+
+    func testServiceRejectsMismatchedPartialSegmentButAcceptsExactOne() async {
+        let wav = Self.makeWAVData(durationSeconds: 1.5)
+        let m3u8URL = URL(string: "https://hls.example.com/audio.m3u8")!
+        let segURL = URL(string: "https://hls.example.com/all.wav")!
+        let m3u8 = """
+        #EXTM3U
+        #EXTINF:1.5,
+        #EXT-X-BYTERANGE:\(wav.count)@0
+        all.wav
+        #EXT-X-ENDLIST
+        """
+        let manifest = WebBrowserObservedManifest(
+            url: m3u8URL,
+            mimeType: "application/vnd.apple.mpegurl",
+            body: Data(m3u8.utf8),
+            headers: [:],
+            observedAt: Date()
+        )
+
+        func analyze(contentRange: String) async -> WebBrowserWaveformAnalysisResult? {
+            let service = WebBrowserWaveformService(ytDLPFetcher: { _, _ in nil }, targetSampleCount: 150)
+            let fetcher: WebBrowserInMemoryFetcher = { url, headers, _ in
+                guard url == segURL, headers["Range"] == "bytes=0-\(wav.count - 1)" else { return nil }
+                return WebBrowserInMemoryFetchResponse(
+                    data: wav,
+                    statusCode: 206,
+                    mimeType: "audio/wav",
+                    contentRange: contentRange,
+                    expectedTotalBytes: Int64(wav.count)
+                )
+            }
+            return await service.analyze(WebBrowserWaveformRequest(
+                pageURL: URL(string: "https://hls.example.com/player")!,
+                mediaSrc: "blob:https://hls.example.com/a",
+                browserDuration: 1.5,
+                observedManifests: [manifest],
+                fetcher: fetcher
+            ))
+        }
+
+        let shifted = await analyze(contentRange: "bytes 10-\(wav.count + 9)/\(wav.count + 10)")
+        XCTAssertNil(shifted, "A 206 for a different window must not be decoded")
+        let exact = await analyze(contentRange: "bytes 0-\(wav.count - 1)/\(wav.count)")
+        XCTAssertEqual(exact?.source, .browserManifestHLS)
+    }
+
+    func testRedirectedHLSSubPlaylistResolvesSegmentsAgainstFinalURL() async {
+        let wav = Self.makeWAVData(durationSeconds: 1.5)
+        let masterURL = URL(string: "https://www.example.com/master.m3u8")!
+        let requestedSubURL = URL(string: "https://www.example.com/sub/audio.m3u8")!
+        let finalSubURL = URL(string: "https://cdn.example.net/edge/audio.m3u8")!
+        let finalSegmentURL = URL(string: "https://cdn.example.net/edge/seg.wav")!
+        let master = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=64000,CODECS="mp4a.40.2"
+        sub/audio.m3u8
+        """
+        let sub = """
+        #EXTM3U
+        #EXTINF:1.5,
+        seg.wav
+        #EXT-X-ENDLIST
+        """
+        let fetcher: WebBrowserInMemoryFetcher = { url, _, _ in
+            if url == requestedSubURL {
+                return WebBrowserInMemoryFetchResponse(
+                    data: Data(sub.utf8),
+                    statusCode: 200,
+                    mimeType: "application/vnd.apple.mpegurl",
+                    finalURL: finalSubURL,
+                    expectedTotalBytes: Int64(sub.utf8.count)
+                )
+            }
+            if url == finalSegmentURL {
+                return WebBrowserInMemoryFetchResponse(
+                    data: wav,
+                    statusCode: 200,
+                    mimeType: "audio/wav",
+                    expectedTotalBytes: Int64(wav.count)
+                )
+            }
+            return nil
+        }
+        let service = WebBrowserWaveformService(ytDLPFetcher: { _, _ in nil }, targetSampleCount: 150)
+        let result = await service.analyze(WebBrowserWaveformRequest(
+            pageURL: URL(string: "https://www.example.com/watch")!,
+            mediaSrc: "blob:https://www.example.com/a",
+            browserDuration: 1.5,
+            observedManifests: [WebBrowserObservedManifest(
+                url: masterURL,
+                mimeType: "application/vnd.apple.mpegurl",
+                body: Data(master.utf8),
+                headers: [:],
+                observedAt: Date()
+            )],
+            fetcher: fetcher
+        ))
+        XCTAssertEqual(result?.source, .browserManifestHLS)
+    }
+
+    func testServiceDecodesEachHLSMapRunWithItsOwnInitSection() async {
+        // WAV header = "init section", PCM body = "media segment": only the matching header
+        // makes each run decode to its full length.
+        let wavA = Self.makeWAVData(durationSeconds: 1.0, frequencyHz: 440)
+        let wavB = Self.makeWAVData(durationSeconds: 1.5, frequencyHz: 880)
+        let headerA = Data(wavA.prefix(44)), bodyA = Data(wavA.dropFirst(44))
+        let headerB = Data(wavB.prefix(44)), bodyB = Data(wavB.dropFirst(44))
+        let base = "https://hls.example.com/vod/"
+        let responses: [String: Data] = [
+            base + "init-a.wav": headerA,
+            base + "a.pcm": bodyA,
+            base + "init-b.wav": headerB,
+            base + "b.pcm": bodyB
+        ]
+        let m3u8 = """
+        #EXTM3U
+        #EXT-X-MAP:URI="init-a.wav"
+        #EXTINF:1.0,
+        a.pcm
+        #EXT-X-MAP:URI="init-b.wav"
+        #EXTINF:1.5,
+        b.pcm
+        #EXT-X-ENDLIST
+        """
+        let fetcher: WebBrowserInMemoryFetcher = { url, _, _ in
+            guard let data = responses[url.absoluteString] else { return nil }
+            return WebBrowserInMemoryFetchResponse(
+                data: data,
+                statusCode: 200,
+                mimeType: nil,
+                expectedTotalBytes: Int64(data.count)
+            )
+        }
+        let service = WebBrowserWaveformService(ytDLPFetcher: { _, _ in nil }, targetSampleCount: 150)
+        let result = await service.analyze(WebBrowserWaveformRequest(
+            pageURL: URL(string: "https://hls.example.com/player")!,
+            mediaSrc: "blob:https://hls.example.com/a",
+            browserDuration: 2.5,
+            observedManifests: [WebBrowserObservedManifest(
+                url: URL(string: base + "audio.m3u8")!,
+                mimeType: "application/vnd.apple.mpegurl",
+                body: Data(m3u8.utf8),
+                headers: [:],
+                observedAt: Date()
+            )],
+            fetcher: fetcher
+        ))
+        XCTAssertEqual(result?.source, .browserManifestHLS)
+        XCTAssertEqual(result?.waveform.duration ?? 0, 2.5, accuracy: 0.05)
+    }
+
+    // MARK: - Review Hardening: Cache Clearing
+
+    func testClearDuringAnalysisRejectsStaleCacheStoreAndNotifies() async {
+        let wav = Self.makeWAVData(durationSeconds: 2.0)
+        final class ServiceRef: @unchecked Sendable {
+            var service: WebBrowserWaveformService?
+        }
+        let ref = ServiceRef()
+        let service = WebBrowserWaveformService(
+            ytDLPFetcher: { _, _ in
+                // The user clears browsing data while yt-dlp is still running.
+                ref.service?.clearSessionCache()
+                return wav
+            },
+            targetSampleCount: 200
+        )
+        ref.service = service
+
+        let notified = expectation(forNotification: WebBrowserWaveformService.cacheDidClearNotification, object: service)
+        let pageURL = URL(string: "https://example.com/watch?v=clear")!
+        let result = await service.analyze(WebBrowserWaveformRequest(
+            pageURL: pageURL,
+            mediaSrc: "blob:https://example.com/1",
+            browserDuration: 2.0,
+            observedManifests: [],
+            fetcher: nil,
+            activeSourceID: 1
+        ))
+        await fulfillment(of: [notified], timeout: 1.0)
+        XCTAssertEqual(result?.source, .ytDLPFallback)
+        XCTAssertNil(
+            service.cachedWaveform(pageURL: pageURL, mediaSrc: "blob:https://example.com/1", duration: 2.0, activeSourceID: 1),
+            "A result computed across a clear must not repopulate the cache"
+        )
+    }
+
+    @MainActor
+    func testCacheClearDropsOpenTabWaveformAndBlobSwapReanalyzes() async {
+        let wav = Self.makeWAVData(durationSeconds: 2.0)
+        let service = WebBrowserWaveformService(ytDLPFetcher: { _, _ in wav }, targetSampleCount: 200)
+        let capture = WebBrowserCaptureService.shared
+        let browser = WebBrowserViewModel(captureService: capture, waveformService: service)
+        let tab = browser.selectedTab
+        let deck = PlayerViewModel()
+        PlaylistViewModel.shared.activeDecks[97] = deck
+        defer {
+            deck.cleanup()
+            PlaylistViewModel.shared.activeDecks.removeValue(forKey: 97)
+            capture.setStateForTesting(isAvailable: false, pixelBuffer: nil)
+        }
+
+        func report(blob: String) {
+            browser.handleTrackerMessage([
+                "found": true, "mode": "video", "sourceWidth": 1280, "sourceHeight": 720,
+                "isPlaying": true, "isMuted": false, "volume": 1.0, "isLooping": true,
+                "playbackRate": 1.0, "currentTime": 0.5, "duration": 2.0, "isLive": false,
+                "isAdPlaying": false, "count": 1, "activeIndex": 0, "activeSourceId": 1,
+                "corsBlocked": false, "mediaSrc": blob
+            ], for: tab.id)
+        }
+
+        browser.handleAddressChange("https://example.com/watch?v=blob", for: tab.id)
+        XCTAssertTrue(deck.connectBrowserInput(tab: tab))
+        report(blob: "blob:https://example.com/first")
+        let deadline = Date().addingTimeInterval(3.0)
+        while tab.waveformData == nil && Date() < deadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNotNil(tab.waveformData)
+
+        // Same <video>, same duration, new MSE blob: a different stream, so analysis restarts.
+        let revBeforeSwap = tab.waveformRevision
+        report(blob: "blob:https://example.com/second")
+        XCTAssertGreaterThan(tab.waveformRevision, revBeforeSwap)
+
+        let swapDeadline = Date().addingTimeInterval(3.0)
+        while tab.waveformData == nil && Date() < swapDeadline {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertNotNil(tab.waveformData)
+
+        // Clearing the cache drops the waveform the open tab (and its Decks) are showing.
+        service.clearSessionCache()
+        XCTAssertNil(tab.waveformData)
+        XCTAssertFalse(tab.isLoadingWaveform)
+    }
+
+    // MARK: - Review Hardening: yt-dlp Subprocess
+
+    func testYTDLPOnlySelectsSingleFileHTTPFormatsAndUsesReadOnlyDirectories() {
+        let tools = WebVideoToolPaths(
+            ytDLP: URL(fileURLWithPath: "/app/Contents/Helpers/yt-dlp"),
+            deno: URL(fileURLWithPath: "/app/Contents/Helpers/deno"),
+            ffmpeg: URL(fileURLWithPath: "/app/Contents/Resources/ffmpeg")
+        )
+        let args = WebBrowserWaveformService.makeYTDLPArguments(
+            pageURL: URL(string: "https://www.youtube.com/watch?v=dQw4w9WgXcQ")!,
+            tools: tools,
+            maxBytes: 50 * 1024 * 1024
+        )
+        guard let formatIndex = args.firstIndex(of: "--format"), formatIndex + 1 < args.count else {
+            return XCTFail("Missing --format")
+        }
+        let alternatives = args[formatIndex + 1].split(separator: "/")
+        XCTAssertFalse(alternatives.isEmpty)
+        for alternative in alternatives {
+            XCTAssertTrue(
+                alternative.hasSuffix(WebBrowserWaveformService.ytDLPStreamingProtocolFilter),
+                "Fragmented (DASH/HLS) formats stage -FragN files on disk: \(alternative)"
+            )
+        }
+        XCTAssertTrue(args.contains("--no-update"))
+
+        let environment = WebBrowserWaveformService.makeYTDLPEnvironment(base: ["PATH": "/usr/bin", "DENO_DIR": "/tmp/x"])
+        XCTAssertEqual(environment["PATH"], "/usr/bin")
+        XCTAssertEqual(environment["DENO_DIR"], "/var/empty")
+        XCTAssertEqual(environment["XDG_CACHE_HOME"], "/var/empty")
+        XCTAssertEqual(environment["DENO_NO_UPDATE_CHECK"], "1")
+    }
+
+    private static func isProcessRunning(matching pattern: String) -> Bool {
+        let pgrep = Process()
+        pgrep.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        pgrep.arguments = ["-f", pattern]
+        pgrep.standardOutput = FileHandle.nullDevice
+        pgrep.standardError = FileHandle.nullDevice
+        guard (try? pgrep.run()) != nil else { return false }
+        pgrep.waitUntilExit()
+        return pgrep.terminationStatus == 0
+    }
+
+    private static func waitUntilProcessGone(matching pattern: String, timeout: TimeInterval = 3.0) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if !isProcessRunning(matching: pattern) { return true }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return !isProcessRunning(matching: pattern)
+    }
+
+    func testSubprocessKillsDescendantsHoldingStdoutAfterLeaderExits() async {
+        let marker = "sleep 30.7311"
+        let start = Date()
+        let output = await WebBrowserWaveformService.runProcessStdoutInMemory(
+            executableURL: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "\(marker) & echo ok"],
+            maxBytes: 1024,
+            timeoutSeconds: 20,
+            pipeDrainGraceSeconds: 0.3
+        )
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5.0, "Must not wait for the orphan's EOF")
+        XCTAssertEqual(output.flatMap { String(data: $0, encoding: .utf8) }, "ok\n")
+        let gone = await Self.waitUntilProcessGone(matching: marker)
+        XCTAssertTrue(gone, "The orphaned descendant must be killed with the process group")
+    }
+
+    func testSubprocessTimeoutTerminatesWholeProcessGroup() async {
+        let marker = "sleep 30.7312"
+        let start = Date()
+        let output = await WebBrowserWaveformService.runProcessStdoutInMemory(
+            executableURL: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "\(marker) & wait"],
+            maxBytes: 1024,
+            timeoutSeconds: 0.3,
+            pipeDrainGraceSeconds: 0.5
+        )
+        XCTAssertNil(output)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 6.0)
+        let gone = await Self.waitUntilProcessGone(matching: marker)
+        XCTAssertTrue(gone, "Timeout must stop the child's descendants, not just the leader")
+    }
+
+    func testSubprocessRunsInReadOnlyDirectoryWithOverriddenEnvironment() async {
+        let readOnly = WebBrowserWaveformService.readOnlyScratchDirectory
+        let probeName = "vjdeck-waveform-write-probe-\(UUID().uuidString)"
+        let blocked = await WebBrowserWaveformService.runProcessStdoutInMemory(
+            executableURL: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "echo x > \(probeName) && echo wrote"],
+            maxBytes: 1024,
+            currentDirectoryURL: readOnly
+        )
+        XCTAssertNil(blocked, "Relative writes from the child must fail")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: readOnly.appendingPathComponent(probeName).path))
+
+        let env = await WebBrowserWaveformService.runProcessStdoutInMemory(
+            executableURL: URL(fileURLWithPath: "/usr/bin/env"),
+            arguments: [],
+            maxBytes: 64 * 1024,
+            environment: WebBrowserWaveformService.makeYTDLPEnvironment(base: ["PATH": "/usr/bin:/bin"]),
+            currentDirectoryURL: readOnly
+        )
+        let envText = env.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        XCTAssertTrue(envText.contains("DENO_DIR=/var/empty"))
+        XCTAssertTrue(envText.contains("XDG_CACHE_HOME=/var/empty"))
     }
 }
