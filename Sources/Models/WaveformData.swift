@@ -1,7 +1,7 @@
 import Foundation
 import CryptoKit
 
-struct FrequencyBand: Codable {
+struct FrequencyBand: Codable, Equatable {
     let low: Float   // Bass energy (red)
     let mid: Float   // Mid energy (green)
     let high: Float  // High energy (blue)
@@ -11,7 +11,7 @@ struct FrequencyBand: Codable {
     }
 }
 
-struct WaveformData: Codable {
+struct WaveformData: Codable, Equatable {
     let samples: [Float]
     let bands: [FrequencyBand]
     let sampleRate: Double

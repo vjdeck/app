@@ -28,6 +28,37 @@ final class WebBrowserDeckLink {
         var hotCues: [Double?] = HotCueSlots.empty
         var markers: [Double] = []
         var playbackRange: PlaybackRange?
+        var waveformData: WaveformData?
+        var waveformRevision: Int = 0
+        var isLoadingWaveform = false
+        #if DEBUG
+        var waveformDebugSource: String?
+        #endif
+
+        static func == (lhs: State, rhs: State) -> Bool {
+            let coreEqual =
+                lhs.hasVideo == rhs.hasVideo &&
+                lhs.isSeekable == rhs.isSeekable &&
+                lhs.isPlaying == rhs.isPlaying &&
+                lhs.duration == rhs.duration &&
+                lhs.isLooping == rhs.isLooping &&
+                lhs.playbackRate == rhs.playbackRate &&
+                lhs.nudgeRate == rhs.nudgeRate &&
+                lhs.volume == rhs.volume &&
+                lhs.isMuted == rhs.isMuted &&
+                lhs.cuePoint == rhs.cuePoint &&
+                lhs.isCueHeld == rhs.isCueHeld &&
+                lhs.hotCues == rhs.hotCues &&
+                lhs.markers == rhs.markers &&
+                lhs.playbackRange == rhs.playbackRange &&
+                lhs.waveformRevision == rhs.waveformRevision &&
+                lhs.isLoadingWaveform == rhs.isLoadingWaveform
+            #if DEBUG
+            return coreEqual && lhs.waveformDebugSource == rhs.waveformDebugSource
+            #else
+            return coreEqual
+            #endif
+        }
     }
 
     /// Seeks sent while scratching or dragging the playhead, at most this often.
@@ -115,6 +146,12 @@ final class WebBrowserDeckLink {
         next.hotCues = tab.hotCues
         next.markers = tab.markers
         next.playbackRange = tab.playbackRange
+        next.waveformData = hasVideo ? tab.waveformData : nil
+        next.waveformRevision = hasVideo ? tab.waveformRevision : 0
+        next.isLoadingWaveform = hasVideo && tab.isLoadingWaveform
+        #if DEBUG
+        next.waveformDebugSource = hasVideo ? tab.waveformDebugSource : nil
+        #endif
 
         updateClockAnchor(media: hasVideo ? media : nil, rate: tab.effectivePlaybackRate)
 

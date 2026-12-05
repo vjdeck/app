@@ -205,6 +205,15 @@ final class PlayerViewModel: ObservableObject {
     private var isApplyingBrowserState = false
     /// The routed tab has a video the Deck controls.
     @Published private(set) var browserVideoLinked = false
+    /// In-memory waveform for a routed <=10-minute web video (never saved to disk).
+    @Published private(set) var browserWaveformData: WaveformData?
+    @Published private(set) var isBrowserWaveformLoading = false
+    #if DEBUG
+    @Published private(set) var browserWaveformDebugSource: String?
+    #endif
+    private var rawBrowserWaveformData: WaveformData?
+    private var appliedBrowserWaveformRevision: Int = -1
+    private var browserWaveformNormalizeObserver: AnyCancellable?
     private var browserVideoSeekable = false
 
     /// The Web Browser tab whose video the Deck's transport controls.
@@ -1770,6 +1779,15 @@ final class PlayerViewModel: ObservableObject {
         activeNudgeRate = nil
         browserVideoLinked = false
         browserVideoSeekable = false
+        rawBrowserWaveformData = nil
+        appliedBrowserWaveformRevision = -1
+        if browserWaveformData != nil { browserWaveformData = nil }
+        if isBrowserWaveformLoading { isBrowserWaveformLoading = false }
+        #if DEBUG
+        if browserWaveformDebugSource != nil { browserWaveformDebugSource = nil }
+        #endif
+        browserWaveformNormalizeObserver?.cancel()
+        browserWaveformNormalizeObserver = nil
         previewSeekStartPosition = nil
         playbackState = .idle
         durationSeconds = 0
@@ -1838,7 +1856,53 @@ final class PlayerViewModel: ObservableObject {
             playbackRange = state.playbackRange
             updateRenderState { $0.playbackRange = state.playbackRange }
         }
+        if appliedBrowserWaveformRevision != state.waveformRevision {
+            appliedBrowserWaveformRevision = state.waveformRevision
+            rawBrowserWaveformData = state.waveformData
+            let nextWaveform = state.waveformData.map(Self.normalizedWaveform)
+            if nextWaveform != nil || browserWaveformData != nil {
+                browserWaveformData = nextWaveform
+            }
+            if state.waveformData != nil && browserWaveformNormalizeObserver == nil {
+                browserWaveformNormalizeObserver = AppSettings.shared.$normalizeAudio
+                    .dropFirst()
+                    .sink { [weak self] _ in
+                        Task { @MainActor [weak self] in
+                            guard let self, let raw = self.rawBrowserWaveformData else { return }
+                            self.browserWaveformData = Self.normalizedWaveform(raw)
+                        }
+                    }
+            }
+        }
+        if isBrowserWaveformLoading != state.isLoadingWaveform {
+            isBrowserWaveformLoading = state.isLoadingWaveform
+        }
+        #if DEBUG
+        if browserWaveformDebugSource != state.waveformDebugSource {
+            browserWaveformDebugSource = state.waveformDebugSource
+        }
+        #endif
         advanceBrowserClock()
+    }
+
+    private static func normalizedWaveform(_ data: WaveformData) -> WaveformData {
+        let clamped = data.samples.map { min(abs($0), 1.0) }
+        if AppSettings.shared.normalizeAudio,
+           let peak = clamped.max(), peak > 1e-6, peak < 1.0 - 1e-6 {
+            let scale = 1.0 / peak
+            return WaveformData(
+                samples: clamped.map { $0 * scale },
+                bands: data.bands,
+                sampleRate: data.sampleRate,
+                duration: data.duration
+            )
+        }
+        return WaveformData(
+            samples: clamped,
+            bands: data.bands,
+            sampleRate: data.sampleRate,
+            duration: data.duration
+        )
     }
 
     /// Slow/Fast and jog bends on a routed tab: a rate change while playing, like a file, and a
@@ -1882,6 +1946,11 @@ final class PlayerViewModel: ObservableObject {
             playbackClock.jump(to: time)
         } else {
             playbackClock.advance(to: time)
+        }
+        let duration = durationSeconds
+        if duration > 0 {
+            let normalized = max(0, min(1, time / duration))
+            updateRenderState { $0.normalizedPosition = normalized }
         }
     }
 

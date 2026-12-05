@@ -14,12 +14,16 @@ protocol WebBrowserPageController: AnyObject {
     func updateMirrorSize(width: Int, height: Int)
     func updatePreviewAtlasSize(width: Int, height: Int)
     func setPreviewAtlasAllowed(_ allowed: Bool)
+    func fetchInMemory(url: URL, headers: [String: String], maxBytes: Int) async -> WebBrowserInMemoryFetchResponse?
     func close()
 }
 
 extension WebBrowserPageController {
     func updatePreviewAtlasSize(width: Int, height: Int) {}
     func setPreviewAtlasAllowed(_ allowed: Bool) {}
+    func fetchInMemory(url: URL, headers: [String: String], maxBytes: Int) async -> WebBrowserInMemoryFetchResponse? {
+        nil
+    }
 }
 
 /// Manages multiple tabs in the Web Browser window, per-tab Chromium navigation,
@@ -48,6 +52,7 @@ final class WebBrowserViewModel: ObservableObject {
 
     var isEditingAddressBar = false
     let captureService: WebBrowserCaptureService
+    let waveformService: WebBrowserWaveformService
 
     private var cancellables = Set<AnyCancellable>()
     private var deckBrowserObservers: [Int: AnyCancellable] = [:]
@@ -103,8 +108,12 @@ final class WebBrowserViewModel: ObservableObject {
     var detectedMedia: WebBrowserDetectedMedia? { selectedTab.detectedMedia }
     var isPageMuted: Bool { selectedTab.isPageMuted }
 
-    init(captureService: WebBrowserCaptureService? = nil) {
+    init(
+        captureService: WebBrowserCaptureService? = nil,
+        waveformService: WebBrowserWaveformService = .shared
+    ) {
         self.captureService = captureService ?? .shared
+        self.waveformService = waveformService
         let saved = UserDefaults.standard.string(forKey: Self.lastURLKey)
         let initialURL = (saved?.isEmpty == false) ? saved! : WebBrowserURLResolver.defaultHomeURL.absoluteString
         let initialTab = WebBrowserTab(initialURLString: initialURL, title: "Web Browser")
@@ -199,6 +208,7 @@ final class WebBrowserViewModel: ObservableObject {
         guard tabs.count > 1 else { return false }
 
         let closing = tabs[idx]
+        closing.resetWaveformState()
         closing.pauseAllMedia()
         disconnectDecks(boundTo: id)
         captureService.removeTab(id)
@@ -216,6 +226,7 @@ final class WebBrowserViewModel: ObservableObject {
     func closeOtherTabs(keeping id: UUID) {
         guard tabs.contains(where: { $0.id == id }) else { return }
         for tab in tabs where tab.id != id {
+            tab.resetWaveformState()
             tab.pauseAllMedia()
             disconnectDecks(boundTo: tab.id)
             captureService.removeTab(tab.id)
@@ -278,6 +289,9 @@ final class WebBrowserViewModel: ObservableObject {
     }
 
     func resetSessionState() {
+        for tab in tabs {
+            tab.resetWaveformState()
+        }
         let lastURL = selectedTab.currentURL?.absoluteString
             ?? UserDefaults.standard.string(forKey: Self.lastURLKey)
             ?? WebBrowserURLResolver.defaultHomeURL.absoluteString
@@ -331,6 +345,8 @@ final class WebBrowserViewModel: ObservableObject {
         // main-frame load start, so drop the previous video's CUE point here too.
         if let previous = tab.currentURL, !Self.isSameDocument(previous, url) {
             tab.resetCueState()
+            tab.clearObservedManifests()
+            tab.resetWaveformState()
         }
         tab.currentURL = url
         tab.committedAddress = urlString
@@ -340,6 +356,7 @@ final class WebBrowserViewModel: ObservableObject {
         if tabID == selectedTabID {
             UserDefaults.standard.set(urlString, forKey: Self.lastURLKey)
         }
+        refreshWaveformAnalysis(for: tab)
     }
 
     /// `true` when two URLs differ at most by fragment (in-page anchor jumps).
@@ -377,6 +394,8 @@ final class WebBrowserViewModel: ObservableObject {
         tab.clearAudioIndicator()
         tab.isEditingText = false
         tab.resetCueState()
+        tab.clearObservedManifests()
+        tab.resetWaveformState()
         tab.clearActiveSpeedNudge()
         tab.resetCaptureGeometryCache()
         captureService.updateExpectedSource(for: tabID, width: 0, height: 0, hasSource: false, corsBlocked: false)
@@ -410,6 +429,7 @@ final class WebBrowserViewModel: ObservableObject {
             if tab.detectedMedia != nil {
                 tab.detectedMedia = nil
             }
+            tab.resetWaveformState()
             if tab.isPreviewAtlasActive || !tab.detectedSources.isEmpty {
                 tab.stopDetectedSourcePreview(captureService: captureService)
             }
@@ -450,12 +470,14 @@ final class WebBrowserViewModel: ObservableObject {
             sourceCount: max(1, (dict["count"] as? NSNumber)?.intValue ?? 1),
             activeIndex: max(0, (dict["activeIndex"] as? NSNumber)?.intValue ?? 0),
             isCORSBlocked: corsBlocked,
-            activeSourceID: max(0, (dict["activeSourceId"] as? NSNumber)?.intValue ?? 0)
+            activeSourceID: max(0, (dict["activeSourceId"] as? NSNumber)?.intValue ?? 0),
+            mediaSrc: (dict["mediaSrc"] as? String) ?? ""
         )
 
         if tab.detectedMedia != info {
             tab.detectedMedia = info
         }
+        refreshWaveformAnalysis(for: tab)
         if info.sourceCount <= 1 && (tab.isPreviewAtlasActive || !tab.detectedSources.isEmpty) {
             tab.stopDetectedSourcePreview(captureService: captureService)
         }
@@ -644,6 +666,7 @@ final class WebBrowserViewModel: ObservableObject {
                 }
                 if self.deckTabAssignments != updated {
                     self.deckTabAssignments = updated
+                    self.refreshAllTabWaveformAnalyses()
                 }
             }
         }
@@ -660,6 +683,48 @@ final class WebBrowserViewModel: ObservableObject {
         }
         if deckTabAssignments != assignments {
             deckTabAssignments = assignments
+            refreshAllTabWaveformAnalyses()
+        }
+    }
+
+    func handleObservedManifest(
+        body: Data,
+        urlString: String,
+        mimeType: String,
+        headers: [String: String],
+        for tabID: UUID
+    ) {
+        guard let tab = tabs.first(where: { $0.id == tabID }),
+              let url = URL(string: urlString),
+              !body.isEmpty else {
+            return
+        }
+        let manifest = WebBrowserObservedManifest(
+            url: url,
+            mimeType: mimeType,
+            body: body,
+            headers: headers,
+            observedAt: Date()
+        )
+        guard manifest.kind != nil else { return }
+        tab.recordObservedManifest(manifest)
+        refreshWaveformAnalysis(for: tab)
+    }
+
+    private func refreshWaveformAnalysis(for tab: WebBrowserTab) {
+        tab.updateWaveformAnalysis(
+            isRoutedToDeck: routedTabIDs.contains(tab.id),
+            service: waveformService
+        )
+    }
+
+    private func refreshAllTabWaveformAnalyses() {
+        let routed = routedTabIDs
+        for tab in tabs {
+            tab.updateWaveformAnalysis(
+                isRoutedToDeck: routed.contains(tab.id),
+                service: waveformService
+            )
         }
     }
 }

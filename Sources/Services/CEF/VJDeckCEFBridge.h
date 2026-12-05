@@ -30,6 +30,13 @@ didUpdateLoading:(BOOL)isLoading
 /// Delivered synchronously from CEF `OnAcceleratedPaint` for the on-demand multi-source preview
 /// atlas popup (`__vjdeck_preview_atlas`).
 - (void)cefTab:(NSUUID *)tabID didReceivePreviewAtlasIOSurface:(IOSurfaceRef)surface;
+/// Delivered on the main thread when CEF observes a completed HLS (`.m3u8`) or DASH (`.mpd`)
+/// manifest response in this tab, along with safe replay headers (Referer, Origin, etc.).
+- (void)cefTab:(NSUUID *)tabID
+didObserveMediaManifest:(NSData *)body
+           url:(NSString *)urlString
+      mimeType:(NSString *)mimeType
+       headers:(NSDictionary<NSString *, NSString *> *)headers;
 @end
 
 typedef NS_OPTIONS(NSUInteger, VJDeckCEFBrowsingData) {
@@ -78,6 +85,18 @@ typedef NS_OPTIONS(NSUInteger, VJDeckCEFBrowsingData) {
 - (void)setPreviewAtlasAllowed:(BOOL)allowed;
 /// Gives keyboard focus to the web page (no-op until the browser view exists).
 - (void)focusPage;
+/// Fetches an http(s) URL purely into RAM using this tab's Chromium request context (preserving
+/// logged-in cookies while passing `UR_FLAG_DISABLE_CACHE` so zero bytes are written to disk).
+/// Cancels immediately if Content-Length or received bytes exceed `maxBytes`.
+/// Returns a token that can be passed to `-cancelInMemoryFetch:`. Completion always runs once.
+- (nullable NSUUID *)fetchInMemoryURL:(NSString *)urlString
+                              headers:(nullable NSDictionary<NSString *, NSString *> *)headers
+                             maxBytes:(NSUInteger)maxBytes
+                           completion:(void (^)(NSData * _Nullable data,
+                                              NSInteger statusCode,
+                                              NSString * _Nullable mimeType,
+                                              int64_t expectedTotalBytes))completion;
+- (void)cancelInMemoryFetch:(NSUUID *)token;
 - (void)close;
 @end
 

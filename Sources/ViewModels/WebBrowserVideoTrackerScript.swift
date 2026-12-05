@@ -947,7 +947,8 @@ enum WebBrowserVideoTrackerScript {
               count: picked.count,
               activeIndex: picked.index,
               activeSourceId: getSourceId(c.el),
-              corsBlocked: lastCORSBlocked
+              corsBlocked: lastCORSBlocked,
+              mediaSrc: mediaURLWithoutHash(v)
             };
           } else {
             detachVideoCallback();
@@ -971,7 +972,8 @@ enum WebBrowserVideoTrackerScript {
               count: picked.count,
               activeIndex: picked.index,
               activeSourceId: getSourceId(c.el),
-              corsBlocked: lastCORSBlocked
+              corsBlocked: lastCORSBlocked,
+              mediaSrc: ''
             };
           }
         }

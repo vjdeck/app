@@ -322,6 +322,10 @@ targets:
       - path: Sources/Services/StillImageDecoder.swift
       - path: Sources/Services/MediaDurationProbe.swift
       - path: Sources/Services/FFmpegDecoder.swift
+      - path: Sources/Services/WaveformExtractor.swift
+      - path: Sources/Services/InMemoryAudioDecoder.swift
+      - path: Sources/Services/WebBrowserManifestParser.swift
+      - path: Sources/Services/WebBrowserWaveformService.swift
       - path: Sources/Utilities/AudioUtils.swift
       - path: Sources/Services/FFmpegInProcessPlayer.swift
       - path: Sources/Services/VideoPlayerService.swift
@@ -371,6 +375,7 @@ targets:
           - "-lavcodec"
           - "-lavutil"
           - "-lswscale"
+          - "-lswresample"
           - "-framework Syphon"
         LD_RUNPATH_SEARCH_PATHS:
           - "$(PROJECT_DIR)/Frameworks/FFmpeg/lib"

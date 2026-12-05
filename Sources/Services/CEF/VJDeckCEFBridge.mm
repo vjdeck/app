@@ -14,6 +14,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #pragma clang diagnostic push
@@ -33,6 +34,7 @@
 #include "include/cef_request_handler.h"
 #include "include/cef_resource_handler.h"
 #include "include/cef_resource_request_handler.h"
+#include "include/cef_response_filter.h"
 #include "include/cef_task.h"
 #include "include/cef_urlrequest.h"
 #include "include/wrapper/cef_library_loader.h"
@@ -896,6 +898,341 @@ private:
     IMPLEMENT_REFCOUNTING(VJDeckCORSMediaRequestHandler);
 };
 
+// MARK: - Passive Media Manifest Observer (HLS .m3u8 / DASH .mpd)
+
+static std::string ToLowerASCII(std::string value) {
+    std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return value;
+}
+
+static bool StringEndsWith(const std::string &str, const std::string &suffix) {
+    return str.size() >= suffix.size() &&
+           str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+static bool IsManifestResponse(const std::string &rawURL, const std::string &rawMime) {
+    const std::string mime = ToLowerASCII(rawMime);
+    if (mime == "application/vnd.apple.mpegurl" ||
+        mime == "application/x-mpegurl" ||
+        mime == "audio/mpegurl" ||
+        mime == "audio/x-mpegurl" ||
+        mime == "application/mpegurl" ||
+        mime == "application/dash+xml") {
+        return true;
+    }
+
+    // Strip query & fragment to inspect path extension.
+    std::string path = rawURL;
+    const size_t q = path.find_first_of("?#");
+    if (q != std::string::npos) path.resize(q);
+    path = ToLowerASCII(path);
+
+    if (StringEndsWith(path, ".m3u8") || StringEndsWith(path, ".mpd")) {
+        if (mime.empty() || mime.rfind("text/", 0) == 0 || mime.rfind("application/", 0) == 0 ||
+            mime.rfind("audio/", 0) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static NSDictionary<NSString *, NSString *> *ExtractSafeReplayHeaders(CefRefPtr<CefRequest> request) {
+    NSDictionary<NSString *, NSString *> *result = nil;
+    @autoreleasepool {
+        NSMutableDictionary<NSString *, NSString *> *dict = [NSMutableDictionary dictionary];
+        CefRequest::HeaderMap headers;
+        request->GetHeaderMap(headers);
+        for (const auto &entry : headers) {
+            if (HeaderNameEquals(entry.first, "Referer") ||
+                HeaderNameEquals(entry.first, "Origin") ||
+                HeaderNameEquals(entry.first, "Authorization") ||
+                HeaderNameEquals(entry.first, "Accept-Language")) {
+                NSString *key = [NSString stringWithUTF8String:entry.first.ToString().c_str()];
+                NSString *val = [NSString stringWithUTF8String:entry.second.ToString().c_str()];
+                if (key && val) dict[key] = val;
+            }
+        }
+        if (!dict[@"Referer"] && !dict[@"referer"]) {
+            std::string ref = request->GetReferrerURL().ToString();
+            if (!ref.empty()) {
+                NSString *refNS = [NSString stringWithUTF8String:ref.c_str()];
+                if (refNS) dict[@"Referer"] = refNS;
+            }
+        }
+        result = [dict copy];
+    }
+    return result;
+}
+
+class VJDeckManifestCaptureFilter : public CefResponseFilter {
+public:
+    static constexpr size_t kMaxManifestBytes = 2 * 1024 * 1024;
+
+    bool InitFilter() override { return true; }
+
+    FilterStatus Filter(void *data_in,
+                        size_t data_in_size,
+                        size_t &data_in_read,
+                        void *data_out,
+                        size_t data_out_size,
+                        size_t &data_out_written) override {
+        if (data_in_size == 0) {
+            data_in_read = 0;
+            data_out_written = 0;
+            return RESPONSE_FILTER_DONE;
+        }
+        const size_t toCopy = std::min(data_in_size, data_out_size);
+        if (toCopy > 0 && data_in && data_out) {
+            memcpy(data_out, data_in, toCopy);
+            if (!overflowed_) {
+                if (buffer_.size() + toCopy <= kMaxManifestBytes) {
+                    buffer_.append(static_cast<const char *>(data_in), toCopy);
+                } else {
+                    overflowed_ = true;
+                    buffer_.clear();
+                    buffer_.shrink_to_fit();
+                }
+            }
+        }
+        data_in_read = toCopy;
+        data_out_written = toCopy;
+        return (toCopy < data_in_size) ? RESPONSE_FILTER_NEED_MORE_DATA : RESPONSE_FILTER_DONE;
+    }
+
+    bool overflowed() const { return overflowed_; }
+    const std::string &buffer() const { return buffer_; }
+
+private:
+    std::string buffer_;
+    bool overflowed_ = false;
+
+    IMPLEMENT_REFCOUNTING(VJDeckManifestCaptureFilter);
+};
+
+class VJDeckMediaObserverRequestHandler : public CefResourceRequestHandler {
+public:
+    VJDeckMediaObserverRequestHandler(NSUUID *tabID, __weak id<VJDeckCEFTabDelegate> delegate)
+        : tab_id_(tabID), delegate_(delegate) {}
+
+    CefRefPtr<CefResponseFilter> GetResourceResponseFilter(CefRefPtr<CefBrowser> browser,
+                                                           CefRefPtr<CefFrame> frame,
+                                                           CefRefPtr<CefRequest> request,
+                                                           CefRefPtr<CefResponse> response) override {
+        @autoreleasepool {
+            if (!request || !response) return nullptr;
+            const int status = response->GetStatus();
+            if (status != 200) return nullptr;
+
+            const std::string url = StripURLFragment(request->GetURL().ToString());
+            const std::string mime = response->GetMimeType().ToString();
+            if (!IsManifestResponse(url, mime)) return nullptr;
+
+            CefString contentLengthStr = response->GetHeaderByName("Content-Length");
+            if (!contentLengthStr.empty()) {
+                const int64_t len = strtoll(contentLengthStr.ToString().c_str(), nullptr, 10);
+                if (len > static_cast<int64_t>(VJDeckManifestCaptureFilter::kMaxManifestBytes)) {
+                    return nullptr;
+                }
+            }
+
+            url_ = url;
+            mime_type_ = mime;
+            headers_ = ExtractSafeReplayHeaders(request);
+            filter_ = new VJDeckManifestCaptureFilter();
+            return filter_;
+        }
+    }
+
+    void OnResourceLoadComplete(CefRefPtr<CefBrowser> browser,
+                                CefRefPtr<CefFrame> frame,
+                                CefRefPtr<CefRequest> request,
+                                CefRefPtr<CefResponse> response,
+                                URLRequestStatus status,
+                                int64_t received_content_length) override {
+        @autoreleasepool {
+            if (!filter_ || status != UR_SUCCESS || filter_->overflowed() || filter_->buffer().empty()) {
+                filter_ = nullptr;
+                headers_ = nil;
+                return;
+            }
+            const std::string &buf = filter_->buffer();
+            NSData *body = [NSData dataWithBytes:buf.data() length:buf.size()];
+            NSString *nsURL = [NSString stringWithUTF8String:url_.c_str()];
+            NSString *nsMime = [NSString stringWithUTF8String:mime_type_.c_str()] ?: @"";
+            NSDictionary<NSString *, NSString *> *headers = headers_ ?: @{};
+            filter_ = nullptr;
+            headers_ = nil;
+            if (!body || !nsURL) return;
+
+            __weak id<VJDeckCEFTabDelegate> weakDel = delegate_;
+            NSUUID *tid = tab_id_;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakDel cefTab:tid didObserveMediaManifest:body url:nsURL mimeType:nsMime headers:headers];
+            });
+        }
+    }
+
+private:
+    NSUUID *tab_id_;
+    __weak id<VJDeckCEFTabDelegate> delegate_;
+    CefRefPtr<VJDeckManifestCaptureFilter> filter_;
+    std::string url_;
+    std::string mime_type_;
+    NSDictionary<NSString *, NSString *> *headers_ = nil;
+
+    IMPLEMENT_REFCOUNTING(VJDeckMediaObserverRequestHandler);
+};
+
+// MARK: - Zero-Disk-Cache In-Memory URL Fetch (uses tab's Chromium cookies)
+
+class VJDeckInMemoryFetchClient : public CefURLRequestClient {
+public:
+    using CompletionBlock = void (^)(NSData * _Nullable data,
+                                     NSInteger statusCode,
+                                     NSString * _Nullable mimeType,
+                                     int64_t expectedTotalBytes);
+
+    VJDeckInMemoryFetchClient(size_t maxBytes,
+                              CompletionBlock completion,
+                              std::function<void()> onDone)
+        : max_bytes_(maxBytes),
+          completion_([completion copy]),
+          on_done_(std::move(onDone)),
+          buffer_([NSMutableData data]) {}
+
+    void StartOnIO(CefRefPtr<CefRequest> request, CefRefPtr<CefRequestContext> context) {
+        if (cancelled_.load()) {
+            Finish(nil, 0, nil, -1);
+            return;
+        }
+        url_request_ = CefURLRequest::Create(request, this, context);
+        if (!url_request_) {
+            Finish(nil, 0, nil, -1);
+        }
+    }
+
+    void Cancel() {
+        cancelled_.store(true);
+        CefRefPtr<VJDeckInMemoryFetchClient> self(this);
+        PostToCEFIOThread([self]() {
+            @autoreleasepool {
+                self->buffer_ = nil;
+                if (self->url_request_) {
+                    self->url_request_->Cancel();
+                    self->url_request_ = nullptr;
+                }
+            }
+        });
+        Finish(nil, 0, nil, expected_total_.load());
+    }
+
+    void OnRequestComplete(CefRefPtr<CefURLRequest> request) override {
+        @autoreleasepool {
+            url_request_ = nullptr;
+            CefRefPtr<CefResponse> response = request ? request->GetResponse() : nullptr;
+            const int statusCode = response ? response->GetStatus() : 0;
+            NSString *mimeType = nil;
+            int64_t total = expected_total_.load();
+            if (response) {
+                std::string mimeStr = response->GetMimeType().ToString();
+                if (!mimeStr.empty()) mimeType = [NSString stringWithUTF8String:mimeStr.c_str()];
+                if (total < 0) {
+                    CefString cl = response->GetHeaderByName("Content-Length");
+                    if (!cl.empty()) {
+                        const int64_t parsed = strtoll(cl.ToString().c_str(), nullptr, 10);
+                        if (parsed >= 0) total = parsed;
+                    }
+                }
+                CefString cr = response->GetHeaderByName("Content-Range");
+                if (!cr.empty()) {
+                    const std::string crStr = cr.ToString();
+                    const size_t slash = crStr.find('/');
+                    if (slash != std::string::npos && slash + 1 < crStr.size()) {
+                        const int64_t parsedTotal = strtoll(crStr.c_str() + slash + 1, nullptr, 10);
+                        if (parsedTotal > 0) total = parsedTotal;
+                    }
+                }
+            }
+
+            const bool ok = request &&
+                            request->GetRequestStatus() == UR_SUCCESS &&
+                            (statusCode == 200 || statusCode == 206) &&
+                            !cancelled_.load() &&
+                            !overflowed_.load();
+            NSData *resultData = ok ? [buffer_ copy] : nil;
+            buffer_ = nil;
+            Finish(resultData, statusCode, mimeType, total);
+        }
+    }
+
+    void OnUploadProgress(CefRefPtr<CefURLRequest> request, int64_t current, int64_t total) override {}
+
+    void OnDownloadProgress(CefRefPtr<CefURLRequest> request, int64_t current, int64_t total) override {
+        if (total > 0) {
+            expected_total_.store(total);
+            if (static_cast<uint64_t>(total) > max_bytes_) {
+                overflowed_.store(true);
+                if (request) request->Cancel();
+            }
+        }
+    }
+
+    void OnDownloadData(CefRefPtr<CefURLRequest> request, const void *data, size_t data_length) override {
+        if (cancelled_.load() || overflowed_.load() || !data || data_length == 0) return;
+        if (buffer_.length + data_length > max_bytes_) {
+            overflowed_.store(true);
+            buffer_ = nil;
+            if (request) request->Cancel();
+            return;
+        }
+        [buffer_ appendBytes:data length:data_length];
+    }
+
+    bool GetAuthCredentials(bool isProxy,
+                            const CefString &host,
+                            int port,
+                            const CefString &realm,
+                            const CefString &scheme,
+                            CefRefPtr<CefAuthCallback> callback) override {
+        return false;
+    }
+
+private:
+    void Finish(NSData *data, NSInteger statusCode, NSString *mimeType, int64_t expectedTotal) {
+        CompletionBlock completion = nil;
+        std::function<void()> onDone;
+        {
+            std::lock_guard<std::mutex> lock(finish_mutex_);
+            if (finished_) return;
+            finished_ = true;
+            completion = completion_;
+            completion_ = nil;
+            onDone = std::move(on_done_);
+        }
+        if (onDone) onDone();
+        if (completion) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                completion(data, statusCode, mimeType, expectedTotal);
+            });
+        }
+    }
+
+    size_t max_bytes_;
+    std::mutex finish_mutex_;
+    bool finished_ = false;
+    CompletionBlock completion_;
+    std::function<void()> on_done_;
+    NSMutableData *buffer_;
+    std::atomic<bool> cancelled_{false};
+    std::atomic<bool> overflowed_{false};
+    std::atomic<int64_t> expected_total_{-1};
+    CefRefPtr<CefURLRequest> url_request_;
+
+    IMPLEMENT_REFCOUNTING(VJDeckInMemoryFetchClient);
+};
+
 // MARK: - Main Visible Tab Client (Native Alloy NSView)
 
 class VJDeckTabClient : public CefClient,
@@ -1311,15 +1648,20 @@ public:
                                                                    bool is_download,
                                                                    const CefString &request_initiator,
                                                                    bool &disable_default_handling) override {
-        if (is_navigation || is_download || request->GetResourceType() != RT_MEDIA) return nullptr;
-        const std::string url = StripURLFragment(request->GetURL().ToString());
-        {
+        if (is_navigation || is_download) return nullptr;
+        const CefRequest::ResourceType resourceType = request->GetResourceType();
+        if (resourceType == RT_MEDIA) {
+            const std::string url = StripURLFragment(request->GetURL().ToString());
             std::lock_guard<std::mutex> lock(cors_mutex_);
-            if (std::find(cors_media_urls_.begin(), cors_media_urls_.end(), url) == cors_media_urls_.end()) {
-                return nullptr;
+            if (std::find(cors_media_urls_.begin(), cors_media_urls_.end(), url) != cors_media_urls_.end()) {
+                return new VJDeckCORSMediaRequestHandler();
             }
         }
-        return new VJDeckCORSMediaRequestHandler();
+        if (resourceType == RT_XHR || resourceType == RT_MEDIA ||
+            resourceType == RT_SUB_RESOURCE || resourceType == RT_PREFETCH) {
+            return new VJDeckMediaObserverRequestHandler(tab_id_, delegate_);
+        }
+        return nullptr;
     }
 
 private:
@@ -1898,6 +2240,8 @@ static NSView *VJDeckFindWebContentView(NSView *root) {
     CefRefPtr<VJDeckTabClient> _tabClient;
     BOOL _browserCreationPending;
     std::string _pendingURL;
+    std::mutex _fetchesMutex;
+    std::unordered_map<std::string, CefRefPtr<VJDeckInMemoryFetchClient>> _activeFetches;
 }
 
 - (NSUUID *)tabID {
@@ -2036,8 +2380,111 @@ static NSView *VJDeckFindWebContentView(NSView *root) {
     if (browser) browser->GetHost()->SetFocus(true);
 }
 
+- (nullable NSUUID *)fetchInMemoryURL:(NSString *)urlString
+                              headers:(nullable NSDictionary<NSString *, NSString *> *)headers
+                             maxBytes:(NSUInteger)maxBytes
+                           completion:(void (^)(NSData * _Nullable data,
+                                              NSInteger statusCode,
+                                              NSString * _Nullable mimeType,
+                                              int64_t expectedTotalBytes))completion {
+    if (!completion) return nil;
+    NSURL *parsedURL = urlString.length > 0 ? [NSURL URLWithString:urlString] : nil;
+    NSString *scheme = parsedURL.scheme.lowercaseString;
+    if (!parsedURL || !([scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"]) ||
+        maxBytes == 0 || !_tabClient || g_cefShuttingDown.load()) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            completion(nil, 0, nil, -1);
+        });
+        return nil;
+    }
+
+    CefRefPtr<CefBrowser> browser = _tabClient->GetBrowser();
+    CefRefPtr<CefRequestContext> requestContext =
+        (browser && browser->GetHost()) ? browser->GetHost()->GetRequestContext() : nullptr;
+
+    NSUUID *token = [NSUUID UUID];
+    std::string tokenKey = [token.UUIDString UTF8String];
+
+    CefRefPtr<CefRequest> request = CefRequest::Create();
+    request->SetURL([urlString UTF8String]);
+    request->SetMethod("GET");
+    // Zero disk persistence (UR_FLAG_DISABLE_CACHE) + tab's live cookies (UR_FLAG_ALLOW_STORED_CREDENTIALS).
+    request->SetFlags(UR_FLAG_DISABLE_CACHE | UR_FLAG_ALLOW_STORED_CREDENTIALS | UR_FLAG_NO_RETRY_ON_5XX);
+
+    CefRequest::HeaderMap headerMap;
+    for (NSString *key in headers) {
+        NSString *val = headers[key];
+        if (![key isKindOfClass:[NSString class]] || ![val isKindOfClass:[NSString class]]) continue;
+        if ([key caseInsensitiveCompare:@"Cookie"] == NSOrderedSame) continue;
+        if ([key caseInsensitiveCompare:@"Referer"] == NSOrderedSame) {
+            request->SetReferrer([val UTF8String], REFERRER_POLICY_DEFAULT);
+            continue;
+        }
+        headerMap.insert(std::make_pair(CefString([key UTF8String]), CefString([val UTF8String])));
+    }
+    if (!headerMap.empty()) {
+        request->SetHeaderMap(headerMap);
+    }
+
+    __weak VJDeckCEFTabController *weakSelf = self;
+    CefRefPtr<VJDeckInMemoryFetchClient> client = new VJDeckInMemoryFetchClient(
+        static_cast<size_t>(maxBytes),
+        completion,
+        [weakSelf, tokenKey]() {
+            VJDeckCEFTabController *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            std::lock_guard<std::mutex> lock(strongSelf->_fetchesMutex);
+            strongSelf->_activeFetches.erase(tokenKey);
+        }
+    );
+
+    {
+        std::lock_guard<std::mutex> lock(_fetchesMutex);
+        _activeFetches[tokenKey] = client;
+    }
+
+    if (!PostToCEFIOThread([client, request, requestContext]() {
+            client->StartOnIO(request, requestContext);
+        })) {
+        client->Cancel();
+        return nil;
+    }
+    return token;
+}
+
+- (void)cancelInMemoryFetch:(NSUUID *)token {
+    if (!token) return;
+    std::string tokenKey = [token.UUIDString UTF8String];
+    CefRefPtr<VJDeckInMemoryFetchClient> client;
+    {
+        std::lock_guard<std::mutex> lock(_fetchesMutex);
+        auto it = _activeFetches.find(tokenKey);
+        if (it != _activeFetches.end()) {
+            client = it->second;
+            _activeFetches.erase(it);
+        }
+    }
+    if (client) {
+        client->Cancel();
+    }
+}
+
 - (void)close {
     _browserCreationPending = NO;
+    {
+        std::vector<CefRefPtr<VJDeckInMemoryFetchClient>> pending;
+        {
+            std::lock_guard<std::mutex> lock(_fetchesMutex);
+            pending.reserve(_activeFetches.size());
+            for (auto &kv : _activeFetches) {
+                pending.push_back(kv.second);
+            }
+            _activeFetches.clear();
+        }
+        for (auto &client : pending) {
+            client->Cancel();
+        }
+    }
     if (_tabClient) {
         _tabClient->CloseAll();
         _tabClient = nullptr;

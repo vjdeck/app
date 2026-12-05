@@ -137,7 +137,9 @@ struct MainContentView: View {
                                 // The web importer replaces this exact scene so
                                 // opening it never pushes the deck controls down.
                                 ScrollingWaveformView(
-                                    waveformData: waveformViewModel.waveformData,
+                                    waveformData: playerViewModel.browserInputActive
+                                        ? playerViewModel.browserWaveformData
+                                        : waveformViewModel.waveformData,
                                     renderer: playerViewModel.renderer,
                                     playerViewModel: playerViewModel,
                                     onRateChange: { rate in
@@ -171,7 +173,9 @@ struct MainContentView: View {
                         if !playerViewModel.isStillImage {
                             // Track overview bar
                             TrackOverviewBar(
-                                waveformData: waveformViewModel.waveformData,
+                                waveformData: playerViewModel.browserInputActive
+                                    ? playerViewModel.browserWaveformData
+                                    : waveformViewModel.waveformData,
                                 clock: playerViewModel.playbackClock,
                                 onSeek: { position in
                                     playerViewModel.seek(toNormalized: position)
@@ -207,6 +211,29 @@ struct MainContentView: View {
                                             }
                                         }
                                     Spacer()
+                                } else if playerViewModel.browserInputActive && playerViewModel.isBrowserWaveformLoading {
+                                    HStack(spacing: 4) {
+                                        ProgressView()
+                                            .controlSize(.mini)
+                                            .scaleEffect(0.6)
+                                            .frame(width: 10, height: 10)
+                                        Text("Analyzing waveform...")
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                    }
+                                    .foregroundColor(.white.opacity(0.5))
+                                    Spacer()
+                                } else {
+                                    #if DEBUG
+                                    if playerViewModel.browserInputActive,
+                                       let debugSource = playerViewModel.browserWaveformDebugSource {
+                                        Text(debugSource)
+                                            .foregroundColor(.cyan.opacity(0.65))
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        Spacer()
+                                    }
+                                    #endif
                                 }
                                 Text(playerViewModel.durationFormatted)
                             }

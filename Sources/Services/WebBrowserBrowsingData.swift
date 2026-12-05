@@ -34,6 +34,9 @@ final class WebBrowserBrowsingData: ObservableObject {
         guard clearingKind == nil else { return }
         clearingKind = kind
         resultMessage = nil
+        if kind.cefData.contains(.cache) {
+            WebBrowserWaveformService.shared.clearSessionCache()
+        }
         Task {
             let succeeded = await withCheckedContinuation { continuation in
                 VJDeckCEFRuntime.clearBrowsingData(kind.cefData) { success in

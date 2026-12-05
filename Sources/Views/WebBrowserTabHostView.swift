@@ -12,6 +12,75 @@ extension VJDeckCEFTabController: WebBrowserPageController {
     func updatePreviewAtlasSize(width: Int, height: Int) {
         updatePreviewAtlasWidth(width, height: height)
     }
+
+    func fetchInMemory(
+        url: URL,
+        headers: [String: String],
+        maxBytes: Int
+    ) async -> WebBrowserInMemoryFetchResponse? {
+        final class TokenBox: @unchecked Sendable {
+            let lock = NSLock()
+            var token: UUID?
+            var cancelled = false
+        }
+        let box = TokenBox()
+        let urlString = url.absoluteString
+        let limit = UInt(max(0, maxBytes))
+
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+                    box.lock.lock()
+                    let alreadyCancelled = box.cancelled
+                    box.lock.unlock()
+                    if alreadyCancelled {
+                        continuation.resume(returning: nil)
+                        return
+                    }
+
+                    let token = self.fetch(
+                        inMemoryURL: urlString,
+                        headers: headers,
+                        maxBytes: limit
+                    ) { data, statusCode, mimeType, expectedTotalBytes in
+                        if let data {
+                            continuation.resume(returning: WebBrowserInMemoryFetchResponse(
+                                data: data,
+                                statusCode: statusCode,
+                                mimeType: mimeType,
+                                expectedTotalBytes: expectedTotalBytes
+                            ))
+                        } else {
+                            continuation.resume(returning: nil)
+                        }
+                    }
+
+                    var shouldCancelNow = false
+                    box.lock.lock()
+                    box.token = token
+                    shouldCancelNow = box.cancelled && token != nil
+                    box.lock.unlock()
+                    if shouldCancelNow, let token {
+                        self.cancel(inMemoryFetch: token)
+                    }
+                }
+            }
+        } onCancel: {
+            box.lock.lock()
+            box.cancelled = true
+            let token = box.token
+            box.lock.unlock()
+            if let token {
+                Task { @MainActor [weak self] in
+                    self?.cancel(inMemoryFetch: token)
+                }
+            }
+        }
+    }
 }
 
 private final class TabContainerView: NSView {
@@ -305,6 +374,24 @@ struct WebBrowserTabHostView: NSViewRepresentable {
                 Task { @MainActor in
                     WebBrowserCaptureService.shared.deliverOwnedPreviewAtlasPixelBuffer(owned, for: tabID)
                 }
+            }
+        }
+
+        func cefTab(
+            _ tabID: UUID,
+            didObserveMediaManifest body: Data,
+            url urlString: String,
+            mimeType: String,
+            headers: [String: String]
+        ) {
+            Task { @MainActor [weak viewModel] in
+                viewModel?.handleObservedManifest(
+                    body: body,
+                    urlString: urlString,
+                    mimeType: mimeType,
+                    headers: headers,
+                    for: tabID
+                )
             }
         }
     }

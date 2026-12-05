@@ -19,6 +19,7 @@ struct WebBrowserDetectedMedia: Equatable {
     let activeIndex: Int
     let isCORSBlocked: Bool
     var activeSourceID: Int = 0
+    var mediaSrc: String = ""
 
     var resolutionLabel: String? {
         guard sourceWidth > 0, sourceHeight > 0 else { return nil }
@@ -46,7 +47,8 @@ struct WebBrowserDetectedMedia: Equatable {
             sourceCount: sourceCount,
             activeIndex: activeIndex,
             isCORSBlocked: isCORSBlocked,
-            activeSourceID: activeSourceID
+            activeSourceID: activeSourceID,
+            mediaSrc: mediaSrc
         )
     }
 }
@@ -180,6 +182,19 @@ final class WebBrowserTab: Identifiable, ObservableObject {
     @Published var hotCues: [Double?] = HotCueSlots.empty
     @Published var markers: [Double] = []
     @Published private(set) var playbackRange: PlaybackRange?
+    /// In-memory-only waveform analyzed for <=10-minute routed web videos (never persisted to disk).
+    @Published var waveformData: WaveformData? {
+        didSet {
+            if oldValue != nil || waveformData != nil {
+                waveformRevision &+= 1
+            }
+        }
+    }
+    @Published private(set) var waveformRevision: Int = 0
+    @Published var isLoadingWaveform: Bool = false
+    #if DEBUG
+    @Published var waveformDebugSource: String?
+    #endif
 
     private var isCuePreviewing = false
     private var lastNonZeroVolume: Double = 1.0
@@ -196,6 +211,18 @@ final class WebBrowserTab: Identifiable, ObservableObject {
     private var lastRateEditUptimeNs: UInt64 = 0
     private var lastVolumeEditUptimeNs: UInt64 = 0
     private var lastCaptureGeometry: (width: Int, height: Int, hasSource: Bool, corsBlocked: Bool)?
+    private(set) var observedManifests: [WebBrowserObservedManifest] = []
+    private var manifestVersion: Int = 0
+    private var activeRequestManifestVersion: Int = 0
+    private var waveformTask: Task<Void, Never>?
+    private var waveformGeneration: Int = 0
+    private var activeWaveformBaseKey: String?
+    private var activeWaveformDuration: Double = 0
+    private var lastAttemptedWaveformBaseKey: String?
+    private var lastAttemptedWaveformDuration: Double = 0
+
+    private static let maxObservedManifests = 16
+    private static let waveformDurationMatchTolerance: Double = 2.0
 
     private static let localEditGraceNs: UInt64 = 350_000_000
 
@@ -606,5 +633,253 @@ final class WebBrowserTab: Identifiable, ObservableObject {
     func requestMirrorRefresh() {
         applySourceMode()
         pageController?.evaluateJavaScript("window.__vjdeckForceReport && window.__vjdeckForceReport();")
+    }
+
+    // MARK: - In-Memory Waveform Analysis
+
+    private static func strippedFragmentURLString(_ url: URL) -> String {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url.absoluteString
+        }
+        components.fragment = nil
+        return components.string ?? url.absoluteString
+    }
+
+    private static func waveformBaseKey(
+        pageURL: URL,
+        mediaSrc: String,
+        activeSourceID: Int
+    ) -> String {
+        let strippedPageURL = strippedFragmentURLString(pageURL)
+        let normalizedSrc = mediaSrc.hasPrefix("http") ? mediaSrc : ""
+        return "\(strippedPageURL)|\(normalizedSrc)|\(activeSourceID)"
+    }
+
+    private static func isSameWaveformVideo(
+        baseKey: String,
+        duration: Double,
+        targetBaseKey: String?,
+        targetDuration: Double
+    ) -> Bool {
+        guard let targetBaseKey, targetBaseKey == baseKey else { return false }
+        return abs(duration - targetDuration) <= waveformDurationMatchTolerance
+    }
+
+    func recordObservedManifest(_ manifest: WebBrowserObservedManifest) {
+        if let idx = observedManifests.firstIndex(where: { $0.url == manifest.url }) {
+            observedManifests.remove(at: idx)
+        }
+        observedManifests.append(manifest)
+        if observedManifests.count > Self.maxObservedManifests {
+            observedManifests.removeFirst(observedManifests.count - Self.maxObservedManifests)
+        }
+        manifestVersion &+= 1
+        if waveformData == nil && !isLoadingWaveform {
+            lastAttemptedWaveformBaseKey = nil
+            lastAttemptedWaveformDuration = 0
+        } else if isLoadingWaveform && activeRequestManifestVersion == 0 {
+            cancelWaveformAnalysis()
+        }
+    }
+
+    func clearObservedManifests() {
+        observedManifests.removeAll()
+        manifestVersion = 0
+    }
+
+    func resetWaveformState() {
+        waveformGeneration &+= 1
+        waveformTask?.cancel()
+        waveformTask = nil
+        if waveformData != nil { waveformData = nil }
+        if isLoadingWaveform { isLoadingWaveform = false }
+        #if DEBUG
+        if waveformDebugSource != nil { waveformDebugSource = nil }
+        #endif
+        activeWaveformBaseKey = nil
+        activeWaveformDuration = 0
+        lastAttemptedWaveformBaseKey = nil
+        lastAttemptedWaveformDuration = 0
+        activeRequestManifestVersion = 0
+    }
+
+    func cancelWaveformAnalysis() {
+        waveformGeneration &+= 1
+        waveformTask?.cancel()
+        waveformTask = nil
+        if isLoadingWaveform { isLoadingWaveform = false }
+        activeWaveformBaseKey = nil
+        activeWaveformDuration = 0
+        lastAttemptedWaveformBaseKey = nil
+        lastAttemptedWaveformDuration = 0
+        activeRequestManifestVersion = 0
+    }
+
+    func updateWaveformAnalysis(
+        isRoutedToDeck: Bool,
+        service: WebBrowserWaveformService = .shared
+    ) {
+        guard isRoutedToDeck else {
+            if isLoadingWaveform || waveformTask != nil {
+                cancelWaveformAnalysis()
+            }
+            return
+        }
+
+        guard let media = detectedMedia,
+              WebBrowserWaveformService.isEligible(
+                duration: media.duration,
+                isLive: media.isLiveStream,
+                isAdPlaying: media.isAdPlaying,
+                isVideo: media.sourceMode == .video
+              ),
+              let pageURL = currentURL ?? WebBrowserURLResolver.resolve(committedAddress) else {
+            if waveformData != nil || isLoadingWaveform || waveformTask != nil {
+                resetWaveformState()
+            }
+            return
+        }
+
+        let baseKey = Self.waveformBaseKey(
+            pageURL: pageURL,
+            mediaSrc: media.mediaSrc,
+            activeSourceID: media.activeSourceID
+        )
+
+        if Self.isSameWaveformVideo(
+            baseKey: baseKey,
+            duration: media.duration,
+            targetBaseKey: activeWaveformBaseKey,
+            targetDuration: activeWaveformDuration
+        ) && (waveformData != nil || isLoadingWaveform) {
+            return
+        }
+        if Self.isSameWaveformVideo(
+            baseKey: baseKey,
+            duration: media.duration,
+            targetBaseKey: lastAttemptedWaveformBaseKey,
+            targetDuration: lastAttemptedWaveformDuration
+        ) {
+            return
+        }
+
+        if let cached = service.cachedWaveform(
+            pageURL: pageURL,
+            mediaSrc: media.mediaSrc,
+            duration: media.duration,
+            activeSourceID: media.activeSourceID
+        ) {
+            waveformGeneration &+= 1
+            waveformTask?.cancel()
+            waveformTask = nil
+            activeRequestManifestVersion = 0
+            activeWaveformBaseKey = baseKey
+            activeWaveformDuration = media.duration
+            lastAttemptedWaveformBaseKey = baseKey
+            lastAttemptedWaveformDuration = media.duration
+            if isLoadingWaveform { isLoadingWaveform = false }
+            waveformData = cached
+            #if DEBUG
+            waveformDebugSource = "WF: Cache"
+            #endif
+            return
+        }
+
+        waveformGeneration &+= 1
+        let generation = waveformGeneration
+        let launchDuration = media.duration
+        let launchManifestVersion = observedManifests.isEmpty ? 0 : manifestVersion
+        waveformTask?.cancel()
+        waveformTask = nil
+        if waveformData != nil { waveformData = nil }
+        #if DEBUG
+        if waveformDebugSource != nil { waveformDebugSource = nil }
+        #endif
+        isLoadingWaveform = true
+        activeWaveformBaseKey = baseKey
+        activeWaveformDuration = launchDuration
+        lastAttemptedWaveformBaseKey = baseKey
+        lastAttemptedWaveformDuration = launchDuration
+        activeRequestManifestVersion = launchManifestVersion
+
+        let controller = pageController
+        let fetcher: WebBrowserInMemoryFetcher? = controller.map { pageController in
+            { [weak pageController] url, headers, maxBytes in
+                guard let pageController else { return nil }
+                return await pageController.fetchInMemory(url: url, headers: headers, maxBytes: maxBytes)
+            }
+        }
+
+        let request = WebBrowserWaveformRequest(
+            pageURL: pageURL,
+            mediaSrc: media.mediaSrc.isEmpty ? nil : media.mediaSrc,
+            browserDuration: media.duration,
+            observedManifests: observedManifests,
+            fetcher: fetcher,
+            activeSourceID: media.activeSourceID
+        )
+
+        waveformTask = Task.detached(priority: .utility) { [weak self] in
+            let result = await service.analyze(request)
+            await MainActor.run { [weak self] in
+                guard let self,
+                      !Task.isCancelled,
+                      self.waveformGeneration == generation,
+                      Self.isSameWaveformVideo(
+                        baseKey: baseKey,
+                        duration: launchDuration,
+                        targetBaseKey: self.activeWaveformBaseKey,
+                        targetDuration: self.activeWaveformDuration
+                      ) else {
+                    return
+                }
+                self.isLoadingWaveform = false
+                self.waveformTask = nil
+                self.activeRequestManifestVersion = 0
+
+                if result == nil && self.manifestVersion != launchManifestVersion {
+                    self.activeWaveformBaseKey = nil
+                    self.activeWaveformDuration = 0
+                    self.lastAttemptedWaveformBaseKey = nil
+                    self.lastAttemptedWaveformDuration = 0
+                    if let currentMedia = self.detectedMedia,
+                       let currentPageURL = self.currentURL ?? WebBrowserURLResolver.resolve(self.committedAddress) {
+                        let currentBaseKey = Self.waveformBaseKey(
+                            pageURL: currentPageURL,
+                            mediaSrc: currentMedia.mediaSrc,
+                            activeSourceID: currentMedia.activeSourceID
+                        )
+                        if Self.isSameWaveformVideo(
+                            baseKey: currentBaseKey,
+                            duration: currentMedia.duration,
+                            targetBaseKey: baseKey,
+                            targetDuration: launchDuration
+                        ) {
+                            self.updateWaveformAnalysis(isRoutedToDeck: true, service: service)
+                            return
+                        }
+                    }
+                }
+
+                if let nextWaveform = result?.waveform {
+                    self.waveformData = nextWaveform
+                } else if self.waveformData != nil {
+                    self.waveformData = nil
+                }
+                #if DEBUG
+                if let result {
+                    self.waveformDebugSource = String(
+                        format: "WF: %@ (%.1fs)",
+                        result.source.debugLabel,
+                        result.elapsedSeconds
+                    )
+                    print("[BrowserWaveform] Loaded via \(result.source.debugLabel) in \(String(format: "%.2fs", result.elapsedSeconds)) for \(pageURL.absoluteString)")
+                } else {
+                    self.waveformDebugSource = "WF: Failed"
+                    print("[BrowserWaveform] Unavailable for \(pageURL.absoluteString)")
+                }
+                #endif
+            }
+        }
     }
 }

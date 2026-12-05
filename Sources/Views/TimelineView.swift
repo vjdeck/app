@@ -111,8 +111,11 @@ struct ScrollingWaveformView: View {
                         visibleSamples: visibleSamples
                     )
                     .allowsHitTesting(false)
+                    .zIndex(0)
                 } else {
-                    Rectangle().fill(Color(red: 0.05, green: 0.05, blue: 0.07))
+                    Rectangle()
+                        .fill(Color(red: 0.05, green: 0.05, blue: 0.07))
+                        .zIndex(0)
                 }
 
                 if let data = waveformData, !data.isEmpty {
@@ -124,6 +127,7 @@ struct ScrollingWaveformView: View {
                         .fill(Color.red.opacity(0.9))
                         .frame(width: 2)
                         .shadow(color: .red.opacity(0.5), radius: 3)
+                        .zIndex(1)
                 }
 
                 if showsWebSpeedPad, let pvm = playerViewModel {
@@ -133,6 +137,7 @@ struct ScrollingWaveformView: View {
                         edgeWidth: 44
                     )
                     .allowsHitTesting(false)
+                    .zIndex(2)
                 }
 
                 // Mapping overlay for Slow / Jog Wheel / Fast
@@ -174,12 +179,14 @@ struct ScrollingWaveformView: View {
                             .background(Color.black.opacity(0.6))
                             .cornerRadius(4)
                         }
+                        .zIndex(3)
                 }
 
                 // Right-click to toggle marker at playhead
                 RightClickOverlay { _ in
                     playerViewModel?.toggleMarker(at: playerViewModel?.normalizedPosition ?? 0)
                 }
+                .zIndex(4)
 
                 // Paused: show Slow/Fast zone indicators (visual only)
                 if isPaused, midi?.isMappingMode != true, !showsWebSpeedPad {
@@ -195,40 +202,7 @@ struct ScrollingWaveformView: View {
                             .frame(width: 44)
                     }
                     .allowsHitTesting(false)
-                }
-
-                // Zoom controls (a web video has no waveform to zoom; its speed pad fills the strip)
-                if !showsWebSpeedPad {
-                    VStack {
-                        HStack {
-                            // Zoom level indicator (shown briefly on change)
-                            if showZoomLabel {
-                                Text("\(Int(round(200.0 / Double(visibleSamples) * 100)))%")
-                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                    .foregroundColor(.white.opacity(0.5))
-                                    .padding(.leading, 6)
-                                    .transition(.opacity)
-                            }
-                            Spacer()
-                            HStack(spacing: 0) {
-                                Button { changeZoom(delta: 50) } label: {
-                                    Image(systemName: "minus")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .frame(width: 22, height: 22)
-                                        .contentShape(Rectangle())
-                                }
-                                Button { changeZoom(delta: -50) } label: {
-                                    Image(systemName: "plus")
-                                        .font(.system(size: 9, weight: .bold))
-                                        .frame(width: 22, height: 22)
-                                        .contentShape(Rectangle())
-                                }
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundColor(.white.opacity(0.4))
-                        }
-                        Spacer()
-                    }
+                    .zIndex(5)
                 }
 
                 // First-launch hint overlay
@@ -273,27 +247,9 @@ struct ScrollingWaveformView: View {
                 }
                 .opacity(showHint ? 1 : 0)
                 .allowsHitTesting(showHint)
+                .zIndex(7)
             }
             .contentShape(Rectangle())
-            .clipShape(RoundedRectangle(cornerRadius: 4))
-            .onAppear {
-                if !UserDefaults.standard.bool(forKey: Self.hintShownKey) {
-                    withAnimation(.easeIn(duration: 0.3)) {
-                        showHint = true
-                    }
-                }
-            }
-            .onChange(of: waveformData?.samples.isEmpty) { _, empty in
-                if empty == false, !UserDefaults.standard.bool(forKey: Self.hintShownKey) {
-                    withAnimation(.easeIn(duration: 0.3)) { showHint = true }
-                }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .showWaveformHint)) { _ in
-                withAnimation(.easeIn(duration: 0.3)) { showHint = true }
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .dismissWaveformHint)) { _ in
-                withAnimation(.easeOut(duration: 0.35)) { showHint = false }
-            }
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
@@ -341,6 +297,57 @@ struct ScrollingWaveformView: View {
                         finishInteraction()
                     }
             )
+            // Zoom controls sit in a dedicated overlay above the Metal NSView and strip drag
+            // gesture so they reliably reappear and stay clickable once a web waveform loads.
+            .overlay(alignment: .top) {
+                HStack {
+                    if showZoomLabel {
+                        Text("\(Int(round(200.0 / Double(visibleSamples) * 100)))%")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.5))
+                            .padding(.leading, 6)
+                            .transition(.opacity)
+                    }
+                    Spacer()
+                    HStack(spacing: 0) {
+                        Button { changeZoom(delta: 50) } label: {
+                            Image(systemName: "minus")
+                                .font(.system(size: 9, weight: .bold))
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                        Button { changeZoom(delta: -50) } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 9, weight: .bold))
+                                .frame(width: 22, height: 22)
+                                .contentShape(Rectangle())
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundColor(.white.opacity(0.4))
+                }
+                .opacity(showsWebSpeedPad || showHint || midi?.isMappingMode == true ? 0 : 1)
+                .allowsHitTesting(!showsWebSpeedPad && !showHint && midi?.isMappingMode != true)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 4))
+            .onAppear {
+                if !UserDefaults.standard.bool(forKey: Self.hintShownKey) {
+                    withAnimation(.easeIn(duration: 0.3)) {
+                        showHint = true
+                    }
+                }
+            }
+            .onChange(of: waveformData?.samples.isEmpty) { _, empty in
+                if empty == false, !UserDefaults.standard.bool(forKey: Self.hintShownKey) {
+                    withAnimation(.easeIn(duration: 0.3)) { showHint = true }
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .showWaveformHint)) { _ in
+                withAnimation(.easeIn(duration: 0.3)) { showHint = true }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .dismissWaveformHint)) { _ in
+                withAnimation(.easeOut(duration: 0.35)) { showHint = false }
+            }
         }
         .frame(minHeight: 15, maxHeight: 80)
         .clipped()
