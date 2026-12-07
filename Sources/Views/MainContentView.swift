@@ -612,7 +612,8 @@ struct MainContentView: View {
             }
             let originalURL = playerViewModel.markerSourceURL ?? url
             waveformViewModel.loadWaveform(from: url, cacheKey: originalURL)
-            syncViewModel.prepareAudio(url: url)
+            // Extraction can finish after the file loaded and its own audio became the reference.
+            syncViewModel.prepareAudio(url: url, sameAudioAs: playerViewModel.fallbackAudioSourceURL)
         }
         .onAppear {
             waveformViewModel.cachedMarkersCallback = { markers in

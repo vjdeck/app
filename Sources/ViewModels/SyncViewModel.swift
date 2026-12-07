@@ -92,12 +92,25 @@ final class SyncViewModel: ObservableObject {
         referenceAudio == .ready
     }
 
-    func prepareAudio(url: URL) {
+    /// Whether `url` is the prepared reference.
+    func isReferenceReady(for url: URL) -> Bool {
+        referenceAudio == .ready && readyReferenceURL == url
+    }
+
+    /// Prepares `url` as the reference Auto Sync matches against. `sameAudioAs` names another
+    /// source of the same audio; when it is already the prepared reference, that one is kept.
+    /// Replacing the reference stops a running sync, which matches against the old one.
+    func prepareAudio(url: URL, sameAudioAs equivalent: URL? = nil) {
+        if let equivalent, isReferenceReady(for: equivalent) { return }
+
         prepareAudioTask?.cancel()
         preparationGeneration &+= 1
         let generation = preparationGeneration
         // The orchestrator still holds this URL's reference, so it stays usable.
         if url != readyReferenceURL {
+            if isActive {
+                stopSync()
+            }
             readyReferenceURL = nil
             referenceAudio = .preparing
         }
