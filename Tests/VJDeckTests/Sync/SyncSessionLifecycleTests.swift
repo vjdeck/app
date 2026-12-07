@@ -15,13 +15,15 @@ final class SyncSessionLifecycleTests: XCTestCase {
         /// While set, preparations wait until `finishPreparation(of:)`.
         var holdsPreparations = false
         var preparedURLs: [URL] = []
+        var keptReferences: [Bool] = []
         private var heldPreparations: [(url: URL, continuation: CheckedContinuation<Void, Never>)] = []
 
         /// On the main actor, like the tests that read and resume it; a held preparation is
         /// recorded in the same step as its URL.
         @MainActor
-        func prepareVideoAudio(url: URL) async -> Bool {
+        func prepareVideoAudio(url: URL, keepingCurrentReference: Bool) async -> Bool {
             preparedURLs.append(url)
+            keptReferences.append(keepingCurrentReference)
             if holdsPreparations {
                 await withCheckedContinuation { heldPreparations.append((url, $0)) }
             }
@@ -37,8 +39,16 @@ final class SyncSessionLifecycleTests: XCTestCase {
         func setInputDevice(_ selection: AudioDeviceSelection) {}
         /// Set before a start; that start throws it.
         var startError: Error?
+        /// While set, starts wait until `finishStart()`.
+        var holdsStarts = false
+        private var heldStart: CheckedContinuation<Void, Never>?
+
+        @MainActor
         func startListening() async throws -> AsyncStream<AudioSyncEvent> {
             starts += 1
+            if holdsStarts {
+                await withCheckedContinuation { heldStart = $0 }
+            }
             if let startError { throw startError }
             return AsyncStream { streams.append($0) }
         }
@@ -49,6 +59,11 @@ final class SyncSessionLifecycleTests: XCTestCase {
             streams.last?.yield(.failure(AudioSyncFailure(message)))
         }
         func stopListening() { stops += 1 }
+        @MainActor
+        func finishStart() {
+            heldStart?.resume()
+            heldStart = nil
+        }
     }
 
     private final class Commands {
@@ -159,7 +174,7 @@ final class SyncSessionLifecycleTests: XCTestCase {
     }
 
     @MainActor
-    func testReadyReferenceIsKeptForAnotherSourceOfTheSameAudio() async throws {
+    func testReadyReferenceStaysInUseWhileTheSameAudioIsPrepared() async throws {
         let fake = FakeOrchestrator()
         fake.holdsPreparations = true
         let viewModel = SyncViewModel(orchestrator: fake)
@@ -170,22 +185,49 @@ final class SyncSessionLifecycleTests: XCTestCase {
         try await waitUntil { fake.preparedURLs.count == 1 }
         fake.finishPreparation(of: file)
         try await waitUntil { viewModel.isReferenceReady(for: file) }
+        viewModel.startSync(currentTime: { 0 }, onSeek: { _ in true }, onRateAdjust: { _ in })
+        try await waitUntil { fake.streams.count == 1 }
 
         viewModel.prepareAudio(url: extracted, sameAudioAs: file)
-        XCTAssertEqual(fake.preparedURLs, [file], "the file's reference is not prepared again")
-        XCTAssertTrue(viewModel.isReferenceReady(for: file))
+        XCTAssertTrue(viewModel.isReferenceReady(for: file), "Auto Sync keeps the file's reference meanwhile")
+        XCTAssertTrue(viewModel.isActive, "the same audio does not stop a running sync")
+        try await waitUntil { fake.preparedURLs.count == 2 }
+        XCTAssertEqual(fake.keptReferences, [false, true])
+
+        fake.finishPreparation(of: extracted)
+        try await waitUntil { viewModel.isReferenceReady(for: extracted) }
+        XCTAssertTrue(viewModel.isActive)
+        viewModel.stopSync()
 
         // While the file's audio is still being prepared, the extracted audio takes over.
         let other = URL(fileURLWithPath: "/tmp/other.mov")
+        let otherExtracted = URL(string: "vjdeck-audio:///other")!
         viewModel.prepareAudio(url: other)
-        try await waitUntil { fake.preparedURLs.count == 2 }
-        viewModel.prepareAudio(url: extracted, sameAudioAs: other)
         try await waitUntil { fake.preparedURLs.count == 3 }
-        fake.finishPreparation(of: extracted)
-        try await waitUntil { viewModel.isReferenceReady(for: extracted) }
+        viewModel.prepareAudio(url: otherExtracted, sameAudioAs: other)
+        try await waitUntil { fake.preparedURLs.count == 4 }
+        XCTAssertEqual(fake.keptReferences.last, false)
+        fake.finishPreparation(of: otherExtracted)
+        try await waitUntil { viewModel.isReferenceReady(for: otherExtracted) }
         fake.finishPreparation(of: other)
         try await Task.sleep(for: .milliseconds(30))
-        XCTAssertTrue(viewModel.isReferenceReady(for: extracted))
+        XCTAssertTrue(viewModel.isReferenceReady(for: otherExtracted))
+    }
+
+    @MainActor
+    func testFailedPreparationOfTheSameAudioKeepsTheReadyReference() async throws {
+        let fake = FakeOrchestrator()
+        let viewModel = SyncViewModel(orchestrator: fake)
+        let file = URL(fileURLWithPath: "/tmp/file.mov")
+        let extracted = URL(string: "vjdeck-audio:///extracted")!
+        fake.failingURLs = [extracted]
+
+        viewModel.prepareAudio(url: file)
+        try await waitUntil { viewModel.isReferenceReady(for: file) }
+        viewModel.prepareAudio(url: extracted, sameAudioAs: file)
+        try await waitUntil { fake.preparedURLs.count == 2 }
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(viewModel.isReferenceReady(for: file))
     }
 
     @MainActor
@@ -208,17 +250,19 @@ final class SyncSessionLifecycleTests: XCTestCase {
     }
 
     @MainActor
-    func testStartOvertakenByAReplacedReferenceDoesNotFail() async throws {
+    func testStartInFlightWhenTheReferenceIsReplacedDoesNotFail() async throws {
         let fake = FakeOrchestrator()
         let viewModel = SyncViewModel(orchestrator: fake)
         viewModel.prepareAudio(url: URL(fileURLWithPath: "/tmp/first.mov"))
         try await waitUntil { viewModel.isReferenceReady }
 
-        // The new preparation clears the orchestrator's reference before the start reads it.
-        fake.startError = AudioSyncOrchestrator.SyncError.noVideoAudio
+        fake.holdsStarts = true
         viewModel.startSync(currentTime: { 0 }, onSeek: { _ in true }, onRateAdjust: { _ in })
-        viewModel.prepareAudio(url: URL(fileURLWithPath: "/tmp/second.mov"))
         try await waitUntil { fake.starts == 1 }
+        // The new preparation clears the orchestrator's reference before the held start reads it.
+        viewModel.prepareAudio(url: URL(fileURLWithPath: "/tmp/second.mov"))
+        fake.startError = AudioSyncOrchestrator.SyncError.noVideoAudio
+        fake.finishStart()
         try await Task.sleep(for: .milliseconds(30))
         XCTAssertFalse(viewModel.isFailed)
         XCTAssertFalse(viewModel.isActive)

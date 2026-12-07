@@ -9,8 +9,10 @@ import os
 protocol AudioSyncOrchestrating: AnyObject {
     var latencyCompensation: Double { get set }
     /// Whether `url` is the prepared reference when this returns. A superseded or failed preparation returns false.
+    /// With `keepingCurrentReference`, the current reference stays in use until `url`'s replaces it,
+    /// and stays after a failure.
     @discardableResult
-    func prepareVideoAudio(url: URL) async -> Bool
+    func prepareVideoAudio(url: URL, keepingCurrentReference: Bool) async -> Bool
     func resetPreparedVideoAudio()
     func setInputDevice(_ selection: AudioDeviceSelection)
     func startListening() async throws -> AsyncStream<AudioSyncEvent>
@@ -137,10 +139,10 @@ final class AudioSyncOrchestrator: AudioSyncOrchestrating, @unchecked Sendable {
     // MARK: - Reference preparation
 
     @discardableResult
-    func prepareVideoAudio(url: URL) async -> Bool {
+    func prepareVideoAudio(url: URL, keepingCurrentReference: Bool = false) async -> Bool {
         guard !Task.isCancelled else { return false }
         let generation: Int
-        switch beginPreparation(for: url) {
+        switch beginPreparation(for: url, keepingCurrentReference: keepingCurrentReference) {
         case .cancelled: return false
         case .alreadyPrepared: return true
         case .started(let started): generation = started
@@ -209,7 +211,7 @@ final class AudioSyncOrchestrator: AudioSyncOrchestrating, @unchecked Sendable {
         case cancelled
     }
 
-    private func beginPreparation(for url: URL) -> PreparationStart {
+    private func beginPreparation(for url: URL, keepingCurrentReference: Bool) -> PreparationStart {
         preparationLock.lock()
         defer { preparationLock.unlock() }
 
@@ -219,10 +221,12 @@ final class AudioSyncOrchestrator: AudioSyncOrchestrating, @unchecked Sendable {
         }
 
         preparationGeneration += 1
-        cachedURL = nil
-        preparedSignature = nil
-        preparedLocalRefiner = nil
-        preparedTempoMatcher = nil
+        if !keepingCurrentReference {
+            cachedURL = nil
+            preparedSignature = nil
+            preparedLocalRefiner = nil
+            preparedTempoMatcher = nil
+        }
         return .started(preparationGeneration)
     }
 

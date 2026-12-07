@@ -98,16 +98,16 @@ final class SyncViewModel: ObservableObject {
     }
 
     /// Prepares `url` as the reference Auto Sync matches against. `sameAudioAs` names another
-    /// source of the same audio; when it is already the prepared reference, that one is kept.
-    /// Replacing the reference stops a running sync, which matches against the old one.
+    /// source of the same audio; when that one is the ready reference, Auto Sync keeps using it
+    /// until `url`'s is ready, and after `url` fails. Replacing the reference with other audio
+    /// stops a running sync, which matches against the old one.
     func prepareAudio(url: URL, sameAudioAs equivalent: URL? = nil) {
-        if let equivalent, isReferenceReady(for: equivalent) { return }
-
+        let keepsCurrent = equivalent.map { isReferenceReady(for: $0) } ?? false
         prepareAudioTask?.cancel()
         preparationGeneration &+= 1
         let generation = preparationGeneration
         // The orchestrator still holds this URL's reference, so it stays usable.
-        if url != readyReferenceURL {
+        if url != readyReferenceURL, !keepsCurrent {
             if isActive {
                 stopSync()
             }
@@ -115,10 +115,18 @@ final class SyncViewModel: ObservableObject {
             referenceAudio = .preparing
         }
         prepareAudioTask = Task { [weak self, orchestrator] in
-            let ready = await orchestrator.prepareVideoAudio(url: url)
+            let ready = await orchestrator.prepareVideoAudio(
+                url: url,
+                keepingCurrentReference: keepsCurrent
+            )
             guard let self, self.preparationGeneration == generation else { return }
-            self.readyReferenceURL = ready ? url : nil
-            self.referenceAudio = ready ? .ready : .failed
+            if ready {
+                self.readyReferenceURL = url
+                self.referenceAudio = .ready
+            } else if !keepsCurrent {
+                self.readyReferenceURL = nil
+                self.referenceAudio = .failed
+            }
         }
     }
 

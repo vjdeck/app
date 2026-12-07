@@ -276,6 +276,50 @@ final class AudioSyncOrchestratorLifecycleTests: XCTestCase {
         XCTAssertFalse(capture.isCapturing)
     }
 
+    func testKeptReferenceServesStartsUntilItsReplacementIsReady() async throws {
+        let capture = FakeCapture()
+        let orchestrator = AudioSyncOrchestrator(micCapture: capture)
+        let currentURL = referenceURL()
+        let replacementURL = URL(fileURLWithPath: "/tmp/vjdeck-replacement-\(UUID().uuidString).wav")
+        let samples = referenceSamples()
+        let gate = ExtractionGate(entered: expectation(description: "replacement extraction entered"))
+        AudioUtils.setExtractionForTesting { url, _ in
+            guard url == replacementURL else { return nil }
+            await gate.wait()
+            return samples
+        }
+        defer {
+            gate.release()
+            orchestrator.stopListening()
+            AudioUtils.setExtractionForTesting(nil)
+            AudioUtils.clearPCMCache(for: currentURL)
+            AudioUtils.clearPCMCache(for: replacementURL)
+        }
+
+        AudioUtils.putCachedPCM(samples, for: currentURL)
+        let currentReady = await orchestrator.prepareVideoAudio(url: currentURL)
+        XCTAssertTrue(currentReady)
+
+        let replacement = Task {
+            await orchestrator.prepareVideoAudio(url: replacementURL, keepingCurrentReference: true)
+        }
+        await fulfillment(of: [gate.entered], timeout: 2)
+        _ = try await orchestrator.startListening()
+        orchestrator.stopListening()
+        gate.release()
+        let replacementReady = await replacement.value
+        XCTAssertTrue(replacementReady)
+
+        let missingReady = await orchestrator.prepareVideoAudio(
+            url: URL(fileURLWithPath: "/nonexistent/no-audio.mov"),
+            keepingCurrentReference: true
+        )
+        XCTAssertFalse(missingReady)
+        _ = try await orchestrator.startListening()
+        orchestrator.stopListening()
+        XCTAssertEqual(capture.starts, 2, "both starts found a prepared reference")
+    }
+
     func testResetInvalidatesInFlightPreparationAndRequiresFreshReference() async throws {
         let capture = FakeCapture()
         let orchestrator = AudioSyncOrchestrator(micCapture: capture)

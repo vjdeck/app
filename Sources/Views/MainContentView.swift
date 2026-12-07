@@ -612,7 +612,8 @@ struct MainContentView: View {
             }
             let originalURL = playerViewModel.markerSourceURL ?? url
             waveformViewModel.loadWaveform(from: url, cacheKey: originalURL)
-            // Extraction can finish after the file loaded and its own audio became the reference.
+            // The audio the Deck plays. It can arrive after the file loaded and the file's own
+            // decode became the reference; that one stays in use until this one is ready.
             syncViewModel.prepareAudio(url: url, sameAudioAs: playerViewModel.fallbackAudioSourceURL)
         }
         .onAppear {
