@@ -97,7 +97,7 @@ struct VideoPreviewView: NSViewRepresentable {
         private var invalidated = false
         private let invalidationLock = NSLock()
         private var throttle = DisplayLinkFrameThrottle()
-        private var frameInterval: Double = 1.0 / 60.0
+        private static let frameInterval: Double = 1.0 / 60.0
         private var presentedEmptyFrame = false
 
         init(playerViewModel: PlayerViewModel) {
@@ -166,12 +166,12 @@ struct VideoPreviewView: NSViewRepresentable {
                     return
                 }
 
-                // Throttle to video fps: live inputs or >30fps → 60Hz, <=30fps → 30Hz
-                let isLiveInput = playerViewModel.isLiveExternalInputForDisplayLink
-                let fps = playerViewModel.playerService.videoFPS
-                frameInterval = (isLiveInput || fps > 30) ? (1.0 / 60.0) : (1.0 / 30.0)
+                // Every refresh up to 60 Hz, whatever the file's fps. A 30 Hz cap
+                // keeps its own phase, so a 30 fps frame change could wait an extra
+                // refresh and show for 1 or 3 refreshes instead of 2, here and on
+                // the deck's Syphon output. The extra renders cost little.
                 let now = CFAbsoluteTimeGetCurrent()
-                guard throttle.shouldRender(at: now, interval: frameInterval) else { return }
+                guard throttle.shouldRender(at: now, interval: Self.frameInterval) else { return }
 
                 let hasContent = playerViewModel.hasPreviewContent
                 if !hasContent && presentedEmptyFrame {

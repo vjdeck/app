@@ -2331,19 +2331,6 @@ final class PlayerViewModel: ObservableObject {
         return hasPixelBuffer
     }
 
-    /// Live inputs (Syphon / Web Browser) have no file FPS metadata and should render at 60Hz.
-    nonisolated var isLiveExternalInputForDisplayLink: Bool {
-        syphonInputLock.lock()
-        let hasSyphon = hasSyphonInput
-        syphonInputLock.unlock()
-        if hasSyphon { return true }
-
-        browserInputLock.lock()
-        let hasBrowser = hasBrowserInput
-        browserInputLock.unlock()
-        return hasBrowser
-    }
-
     nonisolated func renderToLayer(_ layer: CAMetalLayer) {
         // Syphon input — texture directly from client, no pixel buffer conversion
         syphonInputLock.lock()
