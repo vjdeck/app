@@ -126,7 +126,12 @@ final class PCMAudioEngineTests: XCTestCase {
     /// samples stray from that shows a jump.
     private func largestBreak(_ samples: [Float], omega: Double) -> Float {
         let k = Float(2 * cos(omega))
-        return (1..<(samples.count - 1)).map { abs(samples[$0 + 1] - k * samples[$0] + samples[$0 - 1]) }.max() ?? 0
+        var largest: Float = 0
+        for i in 1..<(samples.count - 1) {
+            let predicted: Float = k * samples[i] - samples[i - 1]
+            largest = max(largest, abs(samples[i + 1] - predicted))
+        }
+        return largest
     }
 
     func testSwitchingBetweenOneXAndVarispeedOffAWholeSampleDoesNotJump() {
