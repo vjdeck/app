@@ -125,6 +125,30 @@ final class RealPlayerLifecycleTests: XCTestCase {
     }
 
     @MainActor
+    func testTurningLoopingOnAfterDecodingEndedRestartsPlayback() async throws {
+        let player = FFmpegInProcessPlayer(loadID: 39, settingsSnapshot: settings)
+        defer { player.cleanup() }
+        player.isLooping = false
+        try await player.loadVideo(url: fixture("core-red-silent.mp4"))
+        player.play()
+        // Main stays busy (as while the Web Browser starts Chromium), so no queued
+        // out-point stop runs while the decoder ends at the file's end.
+        let deadline = Date().addingTimeInterval(4)
+        while player.isDecodeThreadActiveForTesting && Date() < deadline {
+            usleep(5_000)
+        }
+        XCTAssertFalse(player.isDecodeThreadActiveForTesting, "Expected the decoder to end without looping")
+        let starts = player.workerThreadStartCountForTesting
+
+        player.isLooping = true
+
+        guard case .playing = player.state else { return XCTFail("Expected playing after looping turned on") }
+        XCTAssertTrue(player.isDecodeThreadActiveForTesting)
+        XCTAssertGreaterThan(player.workerThreadStartCountForTesting, starts)
+        XCTAssertEqual(player.playbackTimeForTesting(), 0, accuracy: 0.05)
+    }
+
+    @MainActor
     func testSilentVideoLoopsThroughRealDecodeThread() async throws {
         let player = FFmpegInProcessPlayer(loadID: 32, settingsSnapshot: settings)
         defer { player.cleanup() }

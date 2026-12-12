@@ -34,9 +34,28 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     var isLooping: Bool {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _isLooping }
         set {
-            stateLock.lock(); _isLooping = newValue; stateLock.unlock()
+            stateLock.lock()
+            let turnedOn = newValue && !_isLooping
+            _isLooping = newValue
+            stateLock.unlock()
             syncAudioLoop()
+            if turnedOn {
+                if Thread.isMainThread {
+                    restartIfDecodingEnded()
+                } else {
+                    DispatchQueue.main.async { [weak self] in self?.restartIfDecodingEnded() }
+                }
+            }
         }
+    }
+
+    /// Without looping the decoder ends at the out point (or a frame queue's
+    /// worth before the file's end), and nothing restarts it once looping is
+    /// turned on, so the video would freeze. Main thread.
+    private func restartIfDecodingEnded() {
+        guard state == .playing, !isReversing, !isTearingDown, !isDecodeThreadActive else { return }
+        stop()
+        play()
     }
 
     // libav state
@@ -78,6 +97,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     var audioURLForTesting: URL? { audioURL }
     private var workerThreadStartsForTesting = 0
     var workerThreadStartCountForTesting: Int { stateLock.withLock { workerThreadStartsForTesting } }
+    var isDecodeThreadActiveForTesting: Bool { isDecodeThreadActive }
     #endif
     private let scrubRefinementQueue = DispatchQueue(label: "com.bada.VJDeck.scrub-refinement", qos: .userInitiated)
 
@@ -2886,13 +2906,16 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         }
 
         let playbackTime = framePlaybackTime(at: target)
+        let bounds = playbackBounds
+        // Without looping the deck never plays past its out point, so the time
+        // reported until the queued stop runs stays at it.
+        let reportedTime = isLooping ? playbackTime : bounds.end.map { min(playbackTime, $0) } ?? playbackTime
 
-        let time = CMTimeMakeWithSeconds(max(0, playbackTime), preferredTimescale: 600)
+        let time = CMTimeMakeWithSeconds(max(0, reportedTime), preferredTimescale: 600)
         currentTime = time
         delegate?.playerDidUpdateTime(time, loadID: loadID)
 
         // Forward playback
-        let bounds = playbackBounds
         // Stops once the audio has played to the end. The coming frame is
         // shown up to a refresh after the audio rendered so far, so stopping
         // by it would cut that audio off; until then the out point below
