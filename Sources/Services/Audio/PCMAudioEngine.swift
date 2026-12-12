@@ -752,7 +752,13 @@ final class PCMAudioEngine {
         if let last = lastVoice {
             // Priming Signalsmith again restarts its output, even at the same position.
             let reprimes = path == .stretch && last.path == .stretch && (pendingStretchReset || stretchOutOfStep)
-            if path != last.path || last.generation != positionGeneration || reprimes {
+            // 1x plays whole samples and forward varispeed plays between
+            // them, so switching between the two off a whole sample would
+            // jump by part of one. Turning around already changes direction
+            // at once, as it always has.
+            let leavesTheSampleGrid = path == .plain && last.path == .plain && min(slope, last.slope) > 0
+                && (slope == 1) != (last.slope == 1) && pos != pos.rounded(.down)
+            if path != last.path || last.generation != positionGeneration || reprimes || leavesTheSampleGrid {
                 if last.path == .stretch {
                     // Raw samples would not line up with Signalsmith's output:
                     // let Signalsmith play the old voice on as it fades.
