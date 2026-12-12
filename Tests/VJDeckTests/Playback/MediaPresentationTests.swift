@@ -93,6 +93,9 @@ final class MediaPresentationTests: XCTestCase {
             throw XCTSkip("Metal device or shader library is unavailable")
         }
         // Each quadrant has its own brightness, so a flip or a misplaced frame shows.
+        // Chroma is constant on purpose: at a sharp chroma edge the two paths
+        // filter colour differently (the Syphon path interpolates it at source
+        // size first), which shifts only edge pixels of the downscaled preview.
         let frame = try makeQuadrantNV12(width: 16, height: 8, luma: [180, 120, 90, 64], cb: 110, cr: 150)
         let planes = try XCTUnwrap(renderer.texturesNV12(from: frame))
         // Taller than the 2:1 frame, so the fit leaves bars above and below.
