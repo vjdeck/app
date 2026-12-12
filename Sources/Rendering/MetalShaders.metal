@@ -972,24 +972,34 @@ static float3 waveformColor(WaveformColumn column, constant WaveformUniforms &u)
 // Three bands: bass blue, mids amber and highs white, each its own envelope
 // drawn over the one before. The bands share the peak's height by how loud each
 // is beside the others, weighed so that mids and highs show as much as they
-// are heard; the band that leads reaches the peak.
+// are heard; a band that clearly leads reaches the peak.
 static float3 drawThreeBands(float3 color, WaveformColumn column, constant WaveformUniforms &u,
                              float distance, float scale, float brightness, float alpha) {
-    float total = length(column.bands);
-    if (total <= 0) return color;
     float peakHeight = min(column.peak * u.gain, 1.0) * scale;
-    float3 heights = peakHeight * min(column.bands * float3(1.0, 1.4, 2.6) / total, float3(1.0));
-    const float3 bandColors[3] = {
-        float3(0.12, 0.40, 1.0),
-        float3(1.0, 0.62, 0.15),
-        float3(0.95, 0.95, 0.90)
-    };
-    for (int band = 0; band < 3; band++) {
-        float height = band == 0 ? max(heights[band], 0.5) : heights[band];
-        float coverage = clamp(height - distance + 0.5, 0.0, 1.0);
-        color = mix(color, bandColors[band] * brightness, coverage * alpha);
+    float total = length(column.bands);
+    // The layers are stacked opaque first, then laid over the background at
+    // `alpha` once, so dimming outside the range or in the lower half holds
+    // however many layers overlap.
+    float3 layers = color;
+    if (total <= 0) {
+        // A peak with no band measured (a web video's band analysis can miss a
+        // short transient), or silence: a gray envelope, never nothing.
+        float coverage = clamp(max(peakHeight, 0.5) - distance + 0.5, 0.0, 1.0);
+        layers = mix(layers, float3(0.55) * brightness, coverage);
+    } else {
+        float3 heights = peakHeight * min(column.bands * float3(1.0, 1.4, 2.6) / total, float3(1.0));
+        const float3 bandColors[3] = {
+            float3(0.12, 0.40, 1.0),
+            float3(1.0, 0.62, 0.15),
+            float3(0.95, 0.95, 0.90)
+        };
+        for (int band = 0; band < 3; band++) {
+            float height = band == 0 ? max(heights[band], 0.5) : heights[band];
+            float coverage = clamp(height - distance + 0.5, 0.0, 1.0);
+            layers = mix(layers, bandColors[band] * brightness, coverage);
+        }
     }
-    return color;
+    return mix(color, layers, alpha);
 }
 
 fragment float4 waveformFragment(VertexOut in [[stage_in]],
