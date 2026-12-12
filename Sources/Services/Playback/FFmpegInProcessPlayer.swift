@@ -341,20 +341,10 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         // assign self.audioURL *before* the cancellation check so cleanup() on a
         // subsequent load (or deinit) can reliably evict the cache entry even if
         // the rest of loadVideo throws out via cancellation.
-        let metadata = libavLock.withLock { () -> (duration: Double?, multichannel: Bool) in
-            guard let formatCtx else { return (nil, false) }
-            let format = formatCtx.pointee
-            // Let FFmpeg keep its automatic stream selection, including on files
-            // with several audio tracks. A possible surround track needs its own mix.
-            let multichannel = (0..<Int(format.nb_streams)).contains { index in
-                guard let params = format.streams[index]?.pointee.codecpar else { return false }
-                return params.pointee.codec_type == AVMEDIA_TYPE_AUDIO && params.pointee.ch_layout.nb_channels > 2
-            }
-            return (Self.formatDurationSeconds(format.duration), multichannel)
+        let estimatedDuration = libavLock.withLock {
+            formatCtx.flatMap { Self.formatDurationSeconds($0.pointee.duration) }
         }
-        let audioURL = try? await FFmpegDecoder.extractAudio(
-            from: url, estimatedDuration: metadata.duration, multichannel: metadata.multichannel
-        )
+        let audioURL = try? await FFmpegDecoder.extractAudio(from: url, estimatedDuration: estimatedDuration)
         self.audioURL = audioURL
         try Task.checkCancellation()
         var audioDurationSec: Double?

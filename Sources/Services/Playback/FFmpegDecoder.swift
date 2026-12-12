@@ -196,28 +196,23 @@ final class FFmpegDecoder {
     /// --enable-muxer=wav`, so raw muxers like `f32le` are unavailable. The WAV
     /// header/chunks add only small overhead and are parsed as stdout streams in, so
     /// the full WAV payload is never duplicated as a second in-memory Data blob.
-    static func extractAudio(from url: URL, estimatedDuration: Double? = nil, multichannel: Bool = false) async throws -> URL {
-        let samples = try await decodeAudio(from: url, estimatedDuration: estimatedDuration, mono: false)
+    static func extractAudio(from url: URL, estimatedDuration: Double? = nil) async throws -> URL {
+        let samples = try await decodeAudio(from: url, estimatedDuration: estimatedDuration)
         let handle = URL(string: "vjdeck-audio:///\(UUID().uuidString)")!
-        AudioUtils.putCachedPCM(samples, for: handle, analysisSource: multichannel ? url : nil)
+        AudioUtils.putCachedPCM(samples, for: handle)
         return handle
     }
 
-    /// A stereo fold cannot reproduce every surround-to-mono matrix (e.g. rear
-    /// center in 4.0). Request the original mix only when analysis needs it.
-    static func decodeAnalysisMono(from url: URL, frames: Int) async throws -> [Float] {
-        try await decodeAudio(from: url, estimatedDuration: Double(frames) / 44_100, mono: true).left
-    }
-
-    private static func decodeAudio(from url: URL, estimatedDuration: Double?, mono: Bool) async throws -> DeckPCM {
+    private static func decodeAudio(from url: URL, estimatedDuration: Double?) async throws -> DeckPCM {
         print("[FFmpeg] Extracting audio: \(url.lastPathComponent)")
 
         let result = try await runFFmpeg(url: url, stdoutReader: { handle in
             try WAVFloat32StreamReader.readSamples(from: handle, estimatedDuration: estimatedDuration)
         }) { input in
-            // Preserve mono at unity (forcing -ac 2 attenuates it by 3 dB).
-            let layout = mono ? ["-ac", "1"] : ["-af", "aformat=channel_layouts=stereo|mono"]
-            return ["-i", input, "-vn"] + layout + ["-ar", "44100", "-c:a", "pcm_f32le", "-f", "wav", "-"]
+            // Keep mono at unity (forcing -ac 2 attenuates it by 3 dB); FFmpeg
+            // mixes anything wider down to stereo.
+            ["-i", input, "-vn", "-af", "aformat=channel_layouts=stereo|mono",
+             "-ar", "44100", "-c:a", "pcm_f32le", "-f", "wav", "-"]
         }
 
         guard result.terminationStatus == 0 else {

@@ -29,7 +29,8 @@ struct DeckPCM: Sendable {
         return isMono ? first : max(first, vDSP.maximumMagnitude(right))
     }
 
-    /// Match the Float32 downmix of FFmpeg -ac 1 and AVAssetReader.
+    /// Match the Float32 downmix of FFmpeg -ac 1 and AVAssetReader. A
+    /// surround source folds FFmpeg's stereo mix, which is what the deck plays.
     func analysisSamples() -> [Float] {
         guard !isMono else { return left }
         let coefficient = Float(0.5).squareRoot()
@@ -52,11 +53,7 @@ enum AudioUtils {
     // Per-URL PCM caches — avoid double extraction when waveform + sync both need
     // PCM on the same deck. Keyed by URL so decks cannot evict each other's entries.
     private static let cacheLock = NSLock()
-    private struct CacheEntry {
-        let pcm: DeckPCM
-        let analysisSource: URL?
-    }
-    private static var cacheByURL: [URL: CacheEntry] = [:]
+    private static var cacheByURL: [URL: DeckPCM] = [:]
     private static var inFlightByURL: [URL: InFlightExtraction] = [:]
     #if VJDECK_TESTING
     private static var extractionForTesting: (@Sendable (URL, CMTimeRange?) async -> [Float]?)?
@@ -141,8 +138,8 @@ enum AudioUtils {
 
         let extraction: FullTrackExtraction = cacheLock.withLock {
             let cached = cacheByURL[url]
-            if let cached, cached.pcm.isMono, cached.analysisSource == nil {
-                return .cached(cached.pcm.left)
+            if let cached, cached.isMono {
+                return .cached(cached.left)
             }
             if var inFlight = inFlightByURL[url] {
                 inFlight.consumers += 1
@@ -159,13 +156,7 @@ enum AudioUtils {
             let task = Task.detached(priority: .userInitiated) {
                 let samples: [Float]?
                 if let cached {
-                    // A surround source keeps FFmpeg's own mono mix; if its
-                    // file can't be read again, the stereo mix still serves.
-                    var decoded: [Float]?
-                    if let source = cached.analysisSource {
-                        decoded = try? await FFmpegDecoder.decodeAnalysisMono(from: source, frames: cached.pcm.count)
-                    }
-                    samples = decoded ?? (Task.isCancelled ? nil : cached.pcm.analysisSamples())
+                    samples = Task.isCancelled ? nil : cached.analysisSamples()
                 } else {
                     samples = await extractPCMUncached(from: url, timeRange: nil)
                 }
@@ -273,7 +264,7 @@ enum AudioUtils {
             // what they derive from it, so holding it would add a third
             // full-length plane for as long as the deck stays loaded.
             if let samples, cacheByURL[url] == nil {
-                cacheByURL[url] = CacheEntry(pcm: DeckPCM(mono: samples), analysisSource: nil)
+                cacheByURL[url] = DeckPCM(mono: samples)
             }
             inFlightByURL.removeValue(forKey: url)
         }
@@ -301,12 +292,12 @@ enum AudioUtils {
         putCachedPCM(DeckPCM(mono: samples), for: url)
     }
 
-    static func putCachedPCM(_ samples: DeckPCM, for url: URL, analysisSource: URL? = nil) {
-        cacheLock.withLock { cacheByURL[url] = CacheEntry(pcm: samples, analysisSource: analysisSource) }
+    static func putCachedPCM(_ samples: DeckPCM, for url: URL) {
+        cacheLock.withLock { cacheByURL[url] = samples }
     }
 
     static func playbackPCM(for url: URL) -> DeckPCM? {
-        cacheLock.withLock { cacheByURL[url]?.pcm }
+        cacheLock.withLock { cacheByURL[url] }
     }
 
     /// Clear the PCM cache. Pass a URL to drop only that entry; pass nil to drop all.

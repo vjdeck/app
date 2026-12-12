@@ -139,17 +139,6 @@ final class AudioExtractionLifecycleTests: XCTestCase {
         }
     }
 
-    func testASurroundDeckWhoseFileIsGoneStillGetsAMono() async throws {
-        let url = URL(string: "vjdeck-audio:///\(UUID().uuidString)")!
-        let missing = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).wav")
-        defer { AudioUtils.clearPCMCache(for: url) }
-        AudioUtils.putCachedPCM(DeckPCM(left: [0.5], right: [0.25]), for: url, analysisSource: missing)
-        let extracted = await AudioUtils.extractPCM(from: url)
-        let mono = try XCTUnwrap(extracted)
-        XCTAssertEqual(mono.count, 1)
-        XCTAssertEqual(mono[0], 0.75 * Float(0.5).squareRoot(), accuracy: 0.000001)
-    }
-
     func testCancellingOneSharedExtractionKeepsOtherConsumerAlive() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("shared-pcm-\(UUID().uuidString).wav")
         let gate = ExtractionGate()
@@ -253,7 +242,7 @@ final class AudioExtractionLifecycleTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(pcm.analysisSamples().first), 1.062132, accuracy: 0.000001)
     }
 
-    func testRearCenterUsesOriginalMonoMatrixWithoutReplacingStereo() async throws {
+    func testRearCenterReachesTheMonoThroughTheStereoMix() async throws {
         let source = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).wav")
         // Front left, right, center and rear center (4.0).
         try Data(wav([0, 0, 0, 1], channels: 4, channelMask: 0x107)).write(to: source)
@@ -262,10 +251,10 @@ final class AudioExtractionLifecycleTests: XCTestCase {
             FFmpegDecoder.setExecutableForTesting(nil, for: source)
         }
         FFmpegDecoder.setExecutableForTesting(try BundledFFmpegForTests.executablePath(), for: source)
-        let handle = try await FFmpegDecoder.extractAudio(from: source, multichannel: true)
+        let handle = try await FFmpegDecoder.extractAudio(from: source)
         defer { AudioUtils.clearPCMCache(for: handle) }
         let mono = await AudioUtils.extractPCM(from: handle)
-        XCTAssertEqual(try XCTUnwrap(mono?.first), 0.5, accuracy: 0.000001)
+        XCTAssertEqual(try XCTUnwrap(mono?.first), 0.7071068, accuracy: 0.000001)
         let pcm = try XCTUnwrap(AudioUtils.playbackPCM(for: handle))
         XCTAssertEqual(try XCTUnwrap(pcm.left.first), 0.5, accuracy: 0.000001)
         XCTAssertEqual(try XCTUnwrap(pcm.right.first), 0.5, accuracy: 0.000001)
