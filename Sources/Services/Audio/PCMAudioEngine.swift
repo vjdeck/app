@@ -206,7 +206,6 @@ final class PCMAudioEngine {
     private var stretchLead = 0
     /// Raised-cosine fade-in; the fade-out is `1 - curve`, so the gains always sum to one.
     private let crossfadeCurve: UnsafeMutablePointer<Float>
-    private let rampPositions: UnsafeMutablePointer<Float>
 
     /// Tests pass `makeOutput` and `deviceDirectory` to stand in for Core
     /// Audio, and a shorter `restartRetryDelay`.
@@ -224,7 +223,6 @@ final class PCMAudioEngine {
         for i in 0..<length {
             crossfadeCurve[i] = Float(0.5 - 0.5 * cos(Double.pi * (Double(i) + 0.5) / Double(length)))
         }
-        rampPositions = .allocate(capacity: Self.rampChunkFrames)
         _wrapAudibleTimes = .allocate(capacity: Self.wrapTimesCapacity)
     }
 
@@ -245,7 +243,6 @@ final class PCMAudioEngine {
         stateLock.deinitialize(count: 1)
         stateLock.deallocate()
         crossfadeCurve.deallocate()
-        rampPositions.deallocate()
         _wrapAudibleTimes.deallocate()
     }
 
@@ -1033,20 +1030,41 @@ final class PCMAudioEngine {
             return
         }
         let end = start + Double(count) * slope
-        if min(start, end) >= 0 && max(start, end) < Double(available - 1) {
-            // Variable rate — vectorized linear interpolation via vDSP. Read
-            // positions count from the lowest whole sample, so Float keeps
-            // sub-sample precision however long the file is.
-            let base = Int(min(start, end))
-            let source = src.baseAddress! + base
-            let sourceLength = vDSP_Length(available - base)
+        if min(start, end) >= 1 && max(start, end) < Double(available - 2) {
+            // Keep all four taps in range, including for reverse playback.
+            // Rebase each chunk in Double so only the fraction rounds to Float.
             var done = 0
             while done < count {
                 let chunk = min(count - done, Self.rampChunkFrames)
-                var first = Float(start + Double(done) * slope - Double(base))
-                var step = Float(slope)
-                vDSP_vramp(&first, &step, rampPositions, 1, vDSP_Length(chunk))
-                vDSP_vlint(source, rampPositions, 1, out + done, 1, vDSP_Length(chunk), sourceLength)
+                let first = start + Double(done) * slope
+                let base = Int(min(first, start + Double(done + chunk) * slope))
+                let source = src.baseAddress! + base
+                let destination = out + done
+                // Gather four adjacent taps per lane, then transpose so each
+                // vector holds the same tap for four consecutive output frames.
+                var positions = SIMD4(0, 1, 2, 3) * slope + (first - Double(base))
+                let vectorEnd = chunk - chunk % 4
+                var i = 0
+                while i < vectorEnd {
+                    let indices = simd_long(positions)
+                    let frac = simd_float(positions - floor(positions))
+                    let taps = simd_float4x4(
+                        Self.taps(source + indices.x), Self.taps(source + indices.y),
+                        Self.taps(source + indices.z), Self.taps(source + indices.w)
+                    ).transpose.columns
+                    let result = Self.hermite(taps.0, taps.1, taps.2, taps.3, frac)
+                    UnsafeMutableRawPointer(destination + i).storeBytes(of: result, as: SIMD4<Float>.self)
+                    positions += 4 * slope
+                    i += 4
+                }
+                var position = positions.x
+                for i in vectorEnd..<chunk {
+                    let idx = Int(position)
+                    let fraction = Float(position - Double(idx))
+                    let tap = source + idx
+                    destination[i] = Self.hermite(tap[-1], tap[0], tap[1], tap[2], fraction)
+                    position += slope
+                }
                 done += chunk
             }
         } else {
@@ -1065,6 +1083,20 @@ final class PCMAudioEngine {
         }
     }
 
+    @inline(__always)
+    private static func taps(_ sample: UnsafePointer<Float>) -> SIMD4<Float> {
+        UnsafeRawPointer(sample - 1).loadUnaligned(as: SIMD4<Float>.self)
+    }
+
+    @inline(__always)
+    private static func hermite(_ s0: SIMD4<Float>, _ s1: SIMD4<Float>, _ s2: SIMD4<Float>,
+                                _ s3: SIMD4<Float>, _ frac: SIMD4<Float>) -> SIMD4<Float> {
+        let c1 = (s2 - s0) * 0.5
+        let c2 = s0.addingProduct(s1, -2.5).addingProduct(s2, 2).addingProduct(s3, -0.5)
+        let c3 = ((s3 - s0) * 0.5).addingProduct(s1 - s2, 1.5)
+        return s1.addingProduct(frac, c1.addingProduct(frac, c2.addingProduct(frac, c3)))
+    }
+
     /// 4-point cubic Hermite interpolation at `idx + frac`.
     @inline(__always)
     private static func hermite(_ s: UnsafeBufferPointer<Float>, _ idx: Int, _ frac: Float, lastIdx: Int) -> Float {
@@ -1072,6 +1104,11 @@ final class PCMAudioEngine {
         let s1 = s[max(0, min(lastIdx, idx))]
         let s2 = s[max(0, min(lastIdx, idx + 1))]
         let s3 = s[max(0, min(lastIdx, idx + 2))]
+        return hermite(s0, s1, s2, s3, frac)
+    }
+
+    @inline(__always)
+    private static func hermite(_ s0: Float, _ s1: Float, _ s2: Float, _ s3: Float, _ frac: Float) -> Float {
         let c1 = (s2 - s0) * 0.5
         let c2 = s0 - s1 * 2.5 + s2 * 2.0 - s3 * 0.5
         let c3 = (s3 - s0) * 0.5 + (s1 - s2) * 1.5

@@ -1,6 +1,79 @@
 import XCTest
 
 final class PCMAudioEngineTests: XCTestCase {
+    private func varispeed(_ samples: [Float], start: Double, rate: Float) -> PCMAudioEngine {
+        let player = PCMAudioEngine()
+        player.prepareOffline(samples: samples)
+        player.setMasterTempo(false)
+        player.seek(to: start / 44_100)
+        player.setRate(rate)
+        player.play()
+        _ = player.renderOffline(frameCount: 256) // Finish the voice fade-in.
+        return player
+    }
+
+    private func referenceHermite(_ samples: [Float], at position: Double) -> Float {
+        let i = Int(position)
+        let t = Float(position - Double(i))
+        let a = samples[max(0, i - 1)]
+        let b = samples[i]
+        let c = samples[min(samples.count - 1, i + 1)]
+        let d = samples[min(samples.count - 1, i + 2)]
+        let c1 = (c - a) * 0.5
+        let c2 = a - b * 2.5 + c * 2 - d * 0.5
+        let c3 = (d - a) * 0.5 + (b - c) * 1.5
+        return ((c3 * t + c2) * t + c1) * t + b
+    }
+
+    func testVarispeedMatchesHermiteAcrossChunksAndPartialVectors() {
+        var seed: UInt32 = 17
+        let samples = (0..<16_384).map { _ -> Float in
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            return Float(seed) / Float(UInt32.max) * 2 - 1
+        }
+        for rate: Float in [0.5, 0.93, 1.07, 1.5, -1] {
+            let player = varispeed(samples, start: 8_192.375, rate: rate)
+            let start = player.offlinePositionSamples
+            let output = player.renderOffline(frameCount: 2_051)
+            for (i, sample) in output.enumerated() {
+                let expected = referenceHermite(samples, at: start + Double(i) * Double(rate))
+                XCTAssertEqual(sample, expected, accuracy: 0.000002, "rate \(rate), frame \(i)")
+            }
+        }
+    }
+
+    func testVarispeedStaysContinuousWhenNextCallbackNeedsClampedTaps() {
+        let samples = (0..<1_024).map { Float(sin(Double($0) * 1.7)) }
+        let player = varispeed(samples, start: 638.25, rate: 0.5)
+        let start = player.offlinePositionSamples
+        let interior = player.renderOffline(frameCount: 256)
+        let edge = player.renderOffline(frameCount: 260)
+        // Check both sides of the join and the final fractional read at 1023.75.
+        for (i, sample) in (interior + edge).enumerated() {
+            XCTAssertEqual(sample, referenceHermite(samples, at: start + Double(i) * 0.5), accuracy: 0.000002)
+        }
+    }
+
+    func testVarispeedHighFrequencySineHasLessErrorThanLinear() {
+        let omega = 2 * Double.pi * 12_000 / 44_100
+        let samples = (0..<4_096).map { Float(sin(Double($0) * omega)) }
+        let rate: Float = 1.07
+        let player = varispeed(samples, start: 16, rate: rate)
+        let start = player.offlinePositionSamples
+        var cubicError = 0.0
+        var linearError = 0.0
+        for (i, sample) in player.renderOffline(frameCount: 2_048).enumerated() {
+            let position = start + Double(i) * Double(rate)
+            let index = Int(position)
+            let t = position - Double(index)
+            let linear = Double(samples[index]) * (1 - t) + Double(samples[index + 1]) * t
+            let ideal = sin(position * omega)
+            cubicError += pow(Double(sample) - ideal, 2)
+            linearError += pow(linear - ideal, 2)
+        }
+        XCTAssertLessThan(cubicError, linearError * 0.5)
+    }
+
     private func engine(sampleCount: Int = 1_000_000, looping: Bool = false) -> PCMAudioEngine {
         let player = PCMAudioEngine()
         player.prepareOffline(samples: [Float](repeating: 0.25, count: sampleCount), looping: looping)
