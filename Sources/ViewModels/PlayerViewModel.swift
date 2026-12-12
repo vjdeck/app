@@ -2345,6 +2345,12 @@ final class PlayerViewModel: ObservableObject {
     }
 
     nonisolated func renderToLayer(_ layer: CAMetalLayer) {
+        // Publish only while something receives this deck's Syphon output.
+        // Without a receiver, the copy and (for NV12) the full-size BGRA
+        // frame it needs are wasted work.
+        let syphonService = self.syphonService
+        let syphon = syphonService?.hasClients == true ? syphonService : nil
+
         // Syphon input — texture directly from client, no pixel buffer conversion
         syphonInputLock.lock()
         let inputClient = hasSyphonInput ? syphonInputClient : nil
@@ -2361,7 +2367,7 @@ final class PlayerViewModel: ObservableObject {
             }
 
             if let cb = renderer.renderAndGetCommandBuffer(texture: texture, toDrawable: drawable, viewSize: size, flipped: true) {
-                syphonService?.publishFrame(texture: texture, commandBuffer: cb)
+                syphon?.publishFrame(texture: texture, commandBuffer: cb)
                 cb.commit()
             }
             return
@@ -2387,13 +2393,20 @@ final class PlayerViewModel: ObservableObject {
             return
         }
 
-        // NV12 path (VideoToolbox HW decoded) — render YUV→BGRA offscreen for Syphon
+        // NV12 path (VideoToolbox HW decoded). Syphon needs the frame as
+        // full-size BGRA; the preview alone can draw the YUV planes directly.
         if MetalRenderer.isNV12(pixelBuffer),
            let textures = renderer.texturesNV12(from: pixelBuffer) {
+            guard let syphon else {
+                renderer.renderYUV(
+                    yTexture: textures.y, uvTexture: textures.uv, toDrawable: drawable, viewSize: size
+                )?.commit()
+                return
+            }
             if let (commandBuffer, bgraTexture) = renderer.renderYUVAndGetTexture(
                 yTexture: textures.y, uvTexture: textures.uv, toDrawable: drawable, viewSize: size
             ) {
-                syphonService?.publishFrame(texture: bgraTexture, commandBuffer: commandBuffer, flipped: true)
+                syphon.publishFrame(texture: bgraTexture, commandBuffer: commandBuffer, flipped: true)
                 commandBuffer.commit()
             }
             return
@@ -2413,7 +2426,7 @@ final class PlayerViewModel: ObservableObject {
                sourceID: sourceID,
                contentMode: mediaRenderState.contentMode
            ) {
-            syphonService?.publishFrame(
+            syphon?.publishFrame(
                 texture: transformedTexture,
                 commandBuffer: commandBuffer,
                 flipped: true
@@ -2423,7 +2436,7 @@ final class PlayerViewModel: ObservableObject {
         }
 
         if let commandBuffer = renderer.renderAndGetCommandBuffer(texture: texture, toDrawable: drawable, viewSize: size) {
-            syphonService?.publishFrame(texture: texture, commandBuffer: commandBuffer, flipped: true)
+            syphon?.publishFrame(texture: texture, commandBuffer: commandBuffer, flipped: true)
             commandBuffer.commit()
         } else {
             renderer.render(texture: texture, toDrawable: drawable, viewSize: size)
