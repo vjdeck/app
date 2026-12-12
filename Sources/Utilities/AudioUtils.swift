@@ -29,14 +29,6 @@ struct DeckPCM: Sendable {
         return isMono ? first : max(first, vDSP.maximumMagnitude(right))
     }
 
-    /// Match the Float32 downmix of FFmpeg -ac 1 and AVAssetReader. A
-    /// surround source folds FFmpeg's stereo mix, which is what the deck plays.
-    func analysisSamples() -> [Float] {
-        guard !isMono else { return left }
-        let coefficient = Float(0.5).squareRoot()
-        return vDSP.multiply(addition: (left, right), coefficient)
-    }
-
     @inline(__always)
     func withPlanes(_ body: (Planes) -> Void) {
         left.withUnsafeBufferPointer { l in
@@ -45,6 +37,50 @@ struct DeckPCM: Sendable {
     }
 
     typealias Planes = (left: UnsafeBufferPointer<Float>, right: UnsafeBufferPointer<Float>)
+}
+
+/// A track's mono for the waveform and Auto Sync, read a range at a time. A
+/// stereo deck folds its planes into the reader's buffer as it goes, so no
+/// full-length mono array is ever made.
+struct AnalysisAudio: Sendable {
+    private let pcm: DeckPCM
+
+    init(_ pcm: DeckPCM) {
+        self.pcm = pcm
+    }
+
+    init(mono: [Float]) {
+        pcm = DeckPCM(mono: mono)
+    }
+
+    var count: Int { pcm.count }
+
+    /// Writes the mono of `range` to `destination`. Stereo folds as FFmpeg
+    /// -ac 1 and AVAssetReader do, (L + R) / √2; a surround source folds
+    /// FFmpeg's stereo mix, which is what the deck plays.
+    func copy(_ range: Range<Int>, into destination: UnsafeMutablePointer<Float>) {
+        guard !range.isEmpty else { return }
+        pcm.withPlanes { planes in
+            let left = planes.left.baseAddress! + range.lowerBound
+            if pcm.isMono {
+                destination.update(from: left, count: range.count)
+            } else {
+                var coefficient = Float(0.5).squareRoot()
+                vDSP_vasm(left, 1, planes.right.baseAddress! + range.lowerBound, 1, &coefficient,
+                          destination, 1, vDSP_Length(range.count))
+            }
+        }
+    }
+
+    /// The whole mono in one array, for callers that need one.
+    func samples() -> [Float] {
+        guard !pcm.isMono else { return pcm.left }
+        guard count > 0 else { return [] }
+        return [Float](unsafeUninitializedCapacity: count) { buffer, initialized in
+            copy(0..<count, into: buffer.baseAddress!)
+            initialized = count
+        }
+    }
 }
 
 enum AudioUtils {
@@ -79,7 +115,7 @@ enum AudioUtils {
     }
 
     private enum FullTrackExtraction {
-        case cached([Float])
+        case cached(DeckPCM)
         case inFlight(InFlightHandle)
         case missing
     }
@@ -135,11 +171,18 @@ enum AudioUtils {
             guard !isSyntheticPCMURL(url) else { return nil }
             return await extractPCMUncached(from: url, timeRange: timeRange)
         }
+        return await analysisAudio(from: url)?.samples()
+    }
+
+    /// A whole track's mono, shared through the same per-URL cache and
+    /// extraction as `extractPCM`, without making a full-length copy of a
+    /// stereo deck's audio.
+    static func analysisAudio(from url: URL) async -> AnalysisAudio? {
+        guard !Task.isCancelled else { return nil }
 
         let extraction: FullTrackExtraction = cacheLock.withLock {
-            let cached = cacheByURL[url]
-            if let cached, cached.isMono {
-                return .cached(cached.left)
+            if let cached = cacheByURL[url] {
+                return .cached(cached)
             }
             if var inFlight = inFlightByURL[url] {
                 inFlight.consumers += 1
@@ -148,18 +191,13 @@ enum AudioUtils {
             }
             // Synthetic handles are cache keys only, not readable media URLs. If
             // the owner already evicted the entry, callers must treat PCM as gone.
-            guard cached != nil || !isSyntheticPCMURL(url) else {
+            guard !isSyntheticPCMURL(url) else {
                 return .missing
             }
 
             let id = UUID()
             let task = Task.detached(priority: .userInitiated) {
-                let samples: [Float]?
-                if let cached {
-                    samples = Task.isCancelled ? nil : cached.analysisSamples()
-                } else {
-                    samples = await extractPCMUncached(from: url, timeRange: nil)
-                }
+                let samples = await extractPCMUncached(from: url, timeRange: nil)
                 finishInFlight(for: url, id: id, samples: samples)
                 return samples
             }
@@ -168,10 +206,10 @@ enum AudioUtils {
         }
 
         switch extraction {
-        case .cached(let samples):
-            return samples
+        case .cached(let pcm):
+            return AnalysisAudio(pcm)
         case .inFlight(let handle):
-            return await waitForInFlight(handle, url: url)
+            return await waitForInFlight(handle, url: url).map(AnalysisAudio.init(mono:))
         case .missing:
             return nil
         }
@@ -259,10 +297,6 @@ enum AudioUtils {
     private static func finishInFlight(for url: URL, id: UUID, samples: [Float]?) {
         cacheLock.withLock {
             guard inFlightByURL[url]?.id == id else { return }
-            // A stereo deck's mono isn't kept: the waveform and Auto Sync
-            // ask together at load and share this result, then keep only
-            // what they derive from it, so holding it would add a third
-            // full-length plane for as long as the deck stays loaded.
             if let samples, cacheByURL[url] == nil {
                 cacheByURL[url] = DeckPCM(mono: samples)
             }

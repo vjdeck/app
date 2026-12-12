@@ -139,6 +139,25 @@ final class AudioExtractionLifecycleTests: XCTestCase {
         }
     }
 
+    func testAStereoDecksWaveformReadsItsPlanesAsItsFoldedMono() throws {
+        var seed: UInt32 = 7
+        func noise() -> Float {
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            return Float(seed) / Float(UInt32.max) * 2 - 1
+        }
+        let left = (0..<300_000).map { _ in noise() }
+        let right = (0..<300_000).map { _ in noise() * 0.5 }
+        let audio = AnalysisAudio(DeckPCM(left: left, right: right))
+        let folded = audio.samples()
+        XCTAssertEqual(folded[12_345], (left[12_345] + right[12_345]) * Float(0.5).squareRoot())
+        let extractor = WaveformExtractor()
+        let duration = Double(folded.count) / 44_100
+        XCTAssertEqual(extractor.generateWaveform(from: audio, duration: duration),
+                       extractor.generateWaveform(from: folded, duration: duration))
+        XCTAssertEqual(extractor.generateDetail(from: audio, duration: duration)?.bins,
+                       extractor.generateDetail(from: folded, duration: duration)?.bins)
+    }
+
     func testCancellingOneSharedExtractionKeepsOtherConsumerAlive() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("shared-pcm-\(UUID().uuidString).wav")
         let gate = ExtractionGate()
@@ -239,7 +258,7 @@ final class AudioExtractionLifecycleTests: XCTestCase {
         XCTAssertEqual(pcm.count, 1)
         XCTAssertEqual(try XCTUnwrap(pcm.left.first), 0.6656854, accuracy: 0.000001)
         XCTAssertEqual(try XCTUnwrap(pcm.right.first), 0.8363961, accuracy: 0.000001)
-        XCTAssertEqual(try XCTUnwrap(pcm.analysisSamples().first), 1.062132, accuracy: 0.000001)
+        XCTAssertEqual(try XCTUnwrap(AnalysisAudio(pcm).samples().first), 1.062132, accuracy: 0.000001)
     }
 
     func testRearCenterReachesTheMonoThroughTheStereoMix() async throws {
@@ -258,7 +277,7 @@ final class AudioExtractionLifecycleTests: XCTestCase {
         let pcm = try XCTUnwrap(AudioUtils.playbackPCM(for: handle))
         XCTAssertEqual(try XCTUnwrap(pcm.left.first), 0.5, accuracy: 0.000001)
         XCTAssertEqual(try XCTUnwrap(pcm.right.first), 0.5, accuracy: 0.000001)
-        XCTAssertEqual(try XCTUnwrap(pcm.analysisSamples().first), 0.7071068, accuracy: 0.000001)
+        XCTAssertEqual(try XCTUnwrap(AnalysisAudio(pcm).samples().first), 0.7071068, accuracy: 0.000001)
     }
 
     func testCancellingRunningFFmpegTerminatesChildPromptly() async throws {
