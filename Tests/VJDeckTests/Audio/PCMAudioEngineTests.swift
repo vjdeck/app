@@ -797,6 +797,20 @@ final class PCMAudioEngineTests: XCTestCase {
         }
     }
 
+    func testTheWaveformHoldsAtTheOutPointWhileTheClockRunsPastIt() {
+        let player = engine(sampleCount: 4_096)
+        player.setMasterTempo(false)
+        player.setRate(1)
+        player.setPlayableEnd(seconds: 1_000 / 44_100)
+        player.seek(to: 644 / 44_100)
+        _ = player.renderOffline(frameCount: 256)
+        _ = player.renderOffline(frameCount: 200)
+        XCTAssertEqual(player.offlinePositionSamples, 1_100, accuracy: 1)
+
+        let shown = player.displayState(at: CACurrentMediaTime() + 0.05, deckTempo: 1).seconds
+        XCTAssertEqual(shown, 1_000 / 44_100, accuracy: 1 / 44_100)
+    }
+
     func testTheWaveformAppearsAtTheDeckTempoInsteadOfStretchingToIt() {
         let player = plainEngine()
         player.setOutputLatencyForTesting(0.05)

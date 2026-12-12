@@ -1345,7 +1345,13 @@ final class PCMAudioEngine {
             if time - _lastDisplayTarget > Self.waveformReappearGap { _waveformTempo.reset(to: _waveformTempoTarget) }
         }
         _lastDisplayTarget = time
-        let position = displayedPositionLocked(at: time, extrapolationMargin: Self.displayExtrapolationMargin)
+        var position = displayedPositionLocked(at: time, extrapolationMargin: Self.displayExtrapolationMargin)
+        // Past the out point (or the samples' end) forward playback is silence
+        // until the deck's stop runs, which waits while the main thread is busy;
+        // the waveform holds there instead of scrolling on.
+        if !_isScrubbing, _playbackRate > 0 {
+            position = min(position, Double(min(_playableEndSample, sampleCount)))
+        }
         let tempo = _isPlaying && !_isScrubbing
             ? _waveformTempo.value(at: outputClockLocked(at: time)) : _waveformTempoTarget
         os_unfair_lock_unlock(stateLock)
