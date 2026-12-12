@@ -5,6 +5,11 @@ import QuartzCore
 /// AppKit owns the display-to-screen association while rendering remains off
 /// the main thread. At most one render can be queued per driver, preventing a
 /// slow frame from building an unbounded callback backlog.
+///
+/// The display links fire on `DisplayLinkThread`, not the main run loop, so deck
+/// playback, Syphon and the master output keep the display's cadence while the
+/// main thread is busy (starting Chromium when the Web Browser first opens,
+/// building a window, a long layout pass).
 final class AppDisplayLinkDriver: NSObject, @unchecked Sendable {
     /// Receives the time the frame being drawn will appear on screen
     /// (`CADisplayLink.targetTimestamp`, in `CACurrentMediaTime` seconds).
@@ -53,12 +58,13 @@ final class AppDisplayLinkDriver: NSObject, @unchecked Sendable {
             stateLock.unlock()
             return
         }
-        let previousLink = displayLink
+        if let previousLink = displayLink {
+            DisplayLinkThread.shared.perform { previousLink.invalidate() }
+        }
         displayLink = nil
         boundScreen = nil
         stateLock.unlock()
 
-        previousLink?.invalidate()
         install(
             screen.displayLink(target: self, selector: #selector(displayLinkDidFire(_:))),
             boundScreen: screen
@@ -69,6 +75,12 @@ final class AppDisplayLinkDriver: NSObject, @unchecked Sendable {
         stateLock.lock()
         let shouldInvalidate = !invalidated
         invalidated = true
+        if let link = displayLink {
+            // Queued under the lock, so it runs after the link's own add.
+            DisplayLinkThread.shared.perform { link.invalidate() }
+        }
+        displayLink = nil
+        boundScreen = nil
         stateLock.unlock()
 
         guard shouldInvalidate else { return }
@@ -77,9 +89,6 @@ final class AppDisplayLinkDriver: NSObject, @unchecked Sendable {
         // CAMetalLayer.nextDrawable().
         if waitForRender, DispatchQueue.getSpecific(key: renderQueueKey) == nil {
             renderQueue.sync {}
-        }
-        Task { @MainActor [self] in
-            invalidateOnMainActor()
         }
     }
 
@@ -93,18 +102,12 @@ final class AppDisplayLinkDriver: NSObject, @unchecked Sendable {
         }
         displayLink = link
         self.boundScreen = boundScreen
+        // Queued under the lock, so a stop() that takes this link queues its
+        // invalidation after the add.
+        DisplayLinkThread.shared.perform {
+            link.add(to: .current, forMode: .common)
+        }
         stateLock.unlock()
-        link.add(to: .main, forMode: .common)
-    }
-
-    @MainActor
-    private func invalidateOnMainActor() {
-        stateLock.lock()
-        let link = displayLink
-        displayLink = nil
-        boundScreen = nil
-        stateLock.unlock()
-        link?.invalidate()
     }
 
     @objc private func displayLinkDidFire(_ link: CADisplayLink) {
@@ -141,6 +144,44 @@ final class AppDisplayLinkDriver: NSObject, @unchecked Sendable {
         stateLock.lock()
         renderScheduled = false
         stateLock.unlock()
+    }
+}
+
+/// The one thread every `AppDisplayLinkDriver` link fires on. Its callbacks only
+/// record the target time and queue a render, so one thread serves them all.
+/// Links are added and invalidated on it, in the order they were queued.
+private final class DisplayLinkThread: @unchecked Sendable {
+    static let shared = DisplayLinkThread()
+
+    private let runLoop: CFRunLoop
+
+    private init() {
+        let ready = DispatchSemaphore(value: 0)
+        let box = RunLoopBox()
+        let thread = Thread {
+            box.runLoop = CFRunLoopGetCurrent()
+            // A run loop with no source returns at once; the port keeps it running
+            // while no display link is installed.
+            RunLoop.current.add(NSMachPort(), forMode: .default)
+            ready.signal()
+            while true {
+                RunLoop.current.run()
+            }
+        }
+        thread.name = "com.bada.VJDeck.display-link"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        ready.wait()
+        runLoop = box.runLoop!
+    }
+
+    func perform(_ block: @escaping () -> Void) {
+        CFRunLoopPerformBlock(runLoop, CFRunLoopMode.commonModes.rawValue, block)
+        CFRunLoopWakeUp(runLoop)
+    }
+
+    private final class RunLoopBox: @unchecked Sendable {
+        var runLoop: CFRunLoop?
     }
 }
 
