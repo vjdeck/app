@@ -901,8 +901,9 @@ final class PCMAudioEngine {
         }
         applyGain(to: out, frames: frames, gain: gain)
 
-        // The 1x path reads whole samples, so it fades out from one too.
-        let voicePosition = path == .plain && slope == 1 ? pos.rounded(.towardZero) : pos
+        // The 1x path reads whole samples, so it fades out from one too,
+        // rounding down as it does before the start.
+        let voicePosition = path == .plain && slope == 1 ? pos.rounded(.down) : pos
         lastVoice = Voice(position: voicePosition, slope: slope, path: path, generation: positionGeneration)
 
         os_unfair_lock_lock(stateLock)
