@@ -970,10 +970,9 @@ static float3 waveformColor(WaveformColumn column, constant WaveformUniforms &u)
 }
 
 // Three bands: bass blue, mids amber and highs white, each its own envelope
-// drawn over the one before. The bands share the peak's height by how loud each
-// is beside the others, weighed so that mids and highs show as much as they
-// are heard; the band that leads rises close to the peak, and reaches it
-// when weighed it is at least as loud as all three together.
+// drawn over the one before. Each band's share of the peak's height is its
+// amplitude over that of all three together, unweighed, so the highs, which
+// carry the least energy, stay a core inside the mids and bass.
 static float3 drawThreeBands(float3 color, WaveformColumn column, constant WaveformUniforms &u,
                              float distance, float scale, float brightness, float alpha) {
     float peakHeight = min(column.peak * u.gain, 1.0) * scale;
@@ -988,7 +987,7 @@ static float3 drawThreeBands(float3 color, WaveformColumn column, constant Wavef
         float coverage = clamp(max(peakHeight, 0.5) - distance + 0.5, 0.0, 1.0);
         layers = mix(layers, float3(0.55) * brightness, coverage);
     } else {
-        float3 heights = peakHeight * min(column.bands * float3(1.0, 1.4, 2.6) / total, float3(1.0));
+        float3 heights = peakHeight * column.bands / total;
         const float3 bandColors[3] = {
             float3(0.12, 0.40, 1.0),
             float3(1.0, 0.62, 0.15),
