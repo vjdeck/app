@@ -304,3 +304,27 @@ enum WaveformColorStyle: String, CaseIterable, Sendable {
         }
     }
 }
+
+/// Where the deck waveform's playhead sits across the strip.
+enum WaveformPlayheadPosition: String, CaseIterable, Sendable {
+    /// Toward the left, like a CDJ-3000: more of what is coming is in view. The default.
+    case left
+    /// In the middle, as much behind as ahead.
+    case center
+
+    static let defaultsKey = "waveformPlayheadPosition"
+    static let standard = WaveformPlayheadPosition.left
+
+    /// The stored position, or the default when none is stored or it is unknown.
+    static func stored(in defaults: UserDefaults = .standard) -> WaveformPlayheadPosition {
+        defaults.string(forKey: defaultsKey).flatMap(WaveformPlayheadPosition.init(rawValue:)) ?? standard
+    }
+
+    /// The playhead's distance from the strip's left edge, as a fraction of its width.
+    var fraction: Double {
+        switch self {
+        case .left: 0.28
+        case .center: 0.5
+        }
+    }
+}

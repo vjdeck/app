@@ -118,6 +118,10 @@ final class DeckWaveformStripView: NSView {
         player.$browserVideoLinked.sink(receiveValue: changed).store(in: &subscriptions)
         midi.mappingChanges.sink(receiveValue: changed).store(in: &subscriptions)
         AppSettings.shared.$waveformColorStyle.sink(receiveValue: changed).store(in: &subscriptions)
+        AppSettings.shared.$waveformPlayheadPosition.sink { [weak self] _ in
+            self?.needsLayout = true
+            self?.setNeedsReconcile()
+        }.store(in: &subscriptions)
 
         let center = NotificationCenter.default
         center.publisher(for: .showWaveformHint).sink { [weak self] _ in
@@ -139,6 +143,9 @@ final class DeckWaveformStripView: NSView {
             self.reconcile()
         }
     }
+
+    /// How far across the strip the playhead sits.
+    private static var playheadFraction: Double { AppSettings.shared.waveformPlayheadPosition.fraction }
 
     private var hasWaveform: Bool { !(waveform?.isEmpty ?? true) }
     private var isPaused: Bool { player.playbackState != .playing }
@@ -165,7 +172,8 @@ final class DeckWaveformStripView: NSView {
                 metalView = view
             }
             metalView?.update(waveform: waveform, visibleSeconds: visibleSeconds,
-                              colorStyle: AppSettings.shared.waveformColorStyle)
+                              colorStyle: AppSettings.shared.waveformColorStyle,
+                              playheadFraction: Self.playheadFraction)
         } else if let metalView {
             metalView.removeFromSuperview()
             self.metalView = nil
@@ -194,7 +202,7 @@ final class DeckWaveformStripView: NSView {
         let height = bounds.height
         metalView?.frame = bounds
         playheadHost.frame = bounds
-        playheadLayer.frame = CGRect(x: (width / 2 - 1).rounded(), y: 0, width: 2, height: height)
+        playheadLayer.frame = CGRect(x: (width * Self.playheadFraction - 1).rounded(), y: 0, width: 2, height: height)
         speedPad.frame = bounds
         mappingOverlay.frame = bounds
         hint.frame = bounds
@@ -227,7 +235,8 @@ final class DeckWaveformStripView: NSView {
         UserDefaults.standard.set(visibleSeconds, forKey: WaveformZoom.defaultsKey)
         if let waveform, !waveform.isEmpty {
             metalView?.update(waveform: waveform, visibleSeconds: visibleSeconds,
-                              colorStyle: AppSettings.shared.waveformColorStyle)
+                              colorStyle: AppSettings.shared.waveformColorStyle,
+                              playheadFraction: Self.playheadFraction)
         }
         zoomLabel.stringValue = WaveformZoom.label(visibleSeconds)
         layoutZoomLabel()

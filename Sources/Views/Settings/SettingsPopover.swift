@@ -355,6 +355,14 @@ struct SettingsView: View {
                     Text("Colors")
                     Text(waveformColorStyleDescription)
                 }
+
+                Picker(selection: $settings.waveformPlayheadPosition) {
+                    Text("Left").tag(WaveformPlayheadPosition.left)
+                    Text("Center").tag(WaveformPlayheadPosition.center)
+                } label: {
+                    Text("Playhead")
+                    Text(waveformPlayheadPositionDescription)
+                }
             }
 
             Section("Behavior") {
@@ -552,6 +560,13 @@ struct SettingsView: View {
         case .threeBand: "Bass, mids and highs as their own layers: blue, amber and white"
         case .energy: "Hue from bass, mids and highs; brightness from loudness"
         case .classic: "Bass, mids and highs as red, green and blue"
+        }
+    }
+
+    private var waveformPlayheadPositionDescription: String {
+        switch settings.waveformPlayheadPosition {
+        case .left: "Toward the left, like a CDJ: more of what is coming is in view"
+        case .center: "In the middle: as much behind as ahead"
         }
     }
 

@@ -164,6 +164,20 @@ final class WaveformDetailTests: XCTestCase {
         XCTAssertEqual(WaveformColorStyle.classic.shaderValue, 1)
         XCTAssertEqual(WaveformColorStyle.threeBand.shaderValue, 2)
     }
+
+    func testTheLeftPlayheadIsTheDefaultAndAChosenPositionStays() throws {
+        let suiteName = "WaveformPlayheadPositionTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        XCTAssertEqual(WaveformPlayheadPosition.stored(in: defaults), .left)
+        defaults.set("center", forKey: WaveformPlayheadPosition.defaultsKey)
+        XCTAssertEqual(WaveformPlayheadPosition.stored(in: defaults), .center)
+        defaults.set("unknown", forKey: WaveformPlayheadPosition.defaultsKey)
+        XCTAssertEqual(WaveformPlayheadPosition.stored(in: defaults), .left)
+
+        XCTAssertLessThan(WaveformPlayheadPosition.left.fraction, 0.5)
+        XCTAssertEqual(WaveformPlayheadPosition.center.fraction, 0.5)
+    }
 }
 
 /// A cached waveform without levels, as every track cached before them has,
