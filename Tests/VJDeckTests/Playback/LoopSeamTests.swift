@@ -1,4 +1,5 @@
 import XCTest
+import CoreMedia
 
 /// Plays a looping file through the real decode thread with an offline audio
 /// engine pulled in real time, as an output device would, and looks at the
@@ -115,5 +116,50 @@ final class LoopSeamTests: XCTestCase {
                 XCTAssertLessThan(result.step, 0.08)
             }
         }
+    }
+
+    /// Frames are picked for the vsync they are shown at, a refresh or so
+    /// ahead of the audio rendered so far; the deck still stops at a
+    /// non-looping out point only once the audio has reached it.
+    @MainActor
+    func testANonLoopingOutPointStopsWhenTheAudioReachesIt() async throws {
+        let settings = AppSettingsSnapshot(
+            normalizeAudio: false, masterTempo: false, selectedOutputDevice: .systemDefault,
+            frameCacheMB: 32, timelinePreviewCacheMB: 500
+        )
+        let player = FFmpegInProcessPlayer(loadID: 92, settingsSnapshot: settings)
+        defer { player.cleanup() }
+        var engine: PCMAudioEngine?
+        player.makeOfflineAudioEngineForTesting = { samples in
+            let offline = PCMAudioEngine()
+            offline.prepareOffline(samples: samples)
+            engine = offline
+            return offline
+        }
+        player.isLooping = false
+        let fixture = TestPaths.fixture("core-green-audio.mp4")
+        FFmpegDecoder.setExecutableForTesting(try BundledFFmpegForTests.executablePath(), for: fixture)
+        defer { FFmpegDecoder.setExecutableForTesting(nil, for: fixture) }
+        try await player.loadVideo(url: fixture)
+        let audio = try XCTUnwrap(engine)
+        player.setPlaybackRange(PlaybackRange(start: 0, end: 0.5))
+        let end = CMTimeGetSeconds(player.duration) * 0.5
+
+        let pump = RealTimePump(engine: audio)
+        player.play()
+        pump.start()
+        defer { _ = pump.stop() }
+        var heard = 0.0
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(4))
+        while clock.now < deadline {
+            if case .stopped = player.state { break }
+            heard = audio.currentTime
+            // Well ahead of the audio, as a frame for the coming vsync is.
+            player.presentFrameForTesting(at: CACurrentMediaTime() + 0.05)
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        guard case .stopped = player.state else { return XCTFail("Expected a stop at the out point") }
+        XCTAssertGreaterThan(heard, end - 512 / 44_100 - 0.003, "stopped before the audio reached the out point")
     }
 }
