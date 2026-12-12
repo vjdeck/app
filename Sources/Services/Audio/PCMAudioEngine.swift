@@ -1017,7 +1017,7 @@ final class PCMAudioEngine {
         if slope == 1 {
             // Exact 1.0x forward — bulk copy.
             let first = Int(start)
-            if first >= 0 && first + count <= available {
+            if start >= 0 && first + count <= available {
                 _ = memcpy(out, src.baseAddress! + first, count * MemoryLayout<Float>.size)
             } else {
                 var position = start

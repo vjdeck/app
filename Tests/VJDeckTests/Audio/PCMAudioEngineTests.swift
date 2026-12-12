@@ -94,6 +94,18 @@ final class PCMAudioEngineTests: XCTestCase {
         }
     }
 
+    func testOneXJustBeforeTheStartWaitsForIt() {
+        let samples = [Float](repeating: 0.5, count: 4_096)
+        let player = varispeed(samples, start: 400, rate: -1.3)
+        _ = player.renderOffline(frameCount: 52) // Stops about 0.4 before the start.
+        let resumed = player.offlinePositionSamples
+        XCTAssert(resumed < 0 && resumed > -1, "resumed at \(resumed)")
+        player.setRate(1)
+        let output = player.renderOffline(frameCount: 4)
+        XCTAssertEqual(output[0], 0)
+        XCTAssertEqual(output[1], 0.5)
+    }
+
     func testReversePlayIsSilentPastTheStart() {
         let samples = [Float](repeating: 0.5, count: 4_096)
         let player = varispeed(samples, start: 400, rate: -1.3)
