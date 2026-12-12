@@ -1073,7 +1073,9 @@ final class PCMAudioEngine {
             var position = start
             for i in 0..<count {
                 let idx = Int(position)
-                if idx >= 0, idx < available {
+                // `Int` truncates toward zero, so a position just before the
+                // start needs its own check.
+                if position >= 0, idx < available {
                     out[i] = Self.hermite(src, idx, Float(position - Double(idx)), lastIdx: lastIdx)
                 } else {
                     out[i] = 0
@@ -1108,7 +1110,7 @@ final class PCMAudioEngine {
     }
 
     @inline(__always)
-    private static func hermite(_ s0: Float, _ s1: Float, _ s2: Float, _ s3: Float, _ frac: Float) -> Float {
+    fileprivate static func hermite(_ s0: Float, _ s1: Float, _ s2: Float, _ s3: Float, _ frac: Float) -> Float {
         let c1 = (s2 - s0) * 0.5
         let c2 = s0 - s1 * 2.5 + s2 * 2.0 - s3 * 0.5
         let c3 = (s3 - s0) * 0.5 + (s1 - s2) * 1.5
@@ -1805,14 +1807,15 @@ private final class Crossfader {
         }
     }
 
-    /// Linear interpolation; silence outside `0..<count`.
+    /// The live voice's 4-point Hermite, so a fade starts where it left
+    /// off; silence outside `0..<count`.
     @inline(__always)
     private static func read(_ samples: UnsafeBufferPointer<Float>, at position: Double, count: Int) -> Float {
         guard position >= 0 else { return 0 }
         let idx = Int(position)
         guard idx < count else { return 0 }
-        let a = samples[idx]
-        let b = idx + 1 < count ? samples[idx + 1] : 0
-        return a + (b - a) * Float(position - Double(idx))
+        let last = count - 1
+        return PCMAudioEngine.hermite(samples[max(0, idx - 1)], samples[idx], samples[min(last, idx + 1)],
+                                      samples[min(last, idx + 2)], Float(position - Double(idx)))
     }
 }

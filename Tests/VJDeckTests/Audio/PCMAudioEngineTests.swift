@@ -74,6 +74,36 @@ final class PCMAudioEngineTests: XCTestCase {
         XCTAssertLessThan(cubicError, linearError * 0.5)
     }
 
+    func testAVarispeedVoiceFadesOutReadingLikeItPlayed() {
+        // Noise, then silence: a seek into the silence leaves only the tail
+        // of the voice that was playing, which must read as it did live.
+        var seed: UInt32 = 29
+        let samples = (0..<16_384).map { i -> Float in
+            seed = seed &* 1_664_525 &+ 1_013_904_223
+            return i < 8_192 ? Float(seed) / Float(UInt32.max) * 2 - 1 : 0
+        }
+        let player = varispeed(samples, start: 2_000.375, rate: 1.07)
+        let tailStart = player.offlinePositionSamples
+        player.seek(to: 12_000.0 / 44_100)
+        for (i, sample) in player.renderOffline(frameCount: 256).enumerated() {
+            let fadeOut = Float(0.5 + 0.5 * cos(Double.pi * (Double(i) + 0.5) / 256))
+            let expected = referenceHermite(samples, at: tailStart + Double(i) * 1.07) * fadeOut
+            // The tail steps its own position, a hair off this one; linear
+            // interpolation misses by well over 1e-4 on most frames.
+            XCTAssertEqual(sample, expected, accuracy: 0.00002, "frame \(i)")
+        }
+    }
+
+    func testReversePlayIsSilentPastTheStart() {
+        let samples = [Float](repeating: 0.5, count: 4_096)
+        let player = varispeed(samples, start: 400, rate: -1.3)
+        let start = player.offlinePositionSamples
+        for (i, sample) in player.renderOffline(frameCount: 100).enumerated() {
+            let position = start - Double(i) * 1.3
+            XCTAssertEqual(sample, position < 0 ? 0 : 0.5, accuracy: 0.000002, "position \(position)")
+        }
+    }
+
     private func engine(sampleCount: Int = 1_000_000, looping: Bool = false) -> PCMAudioEngine {
         let player = PCMAudioEngine()
         player.prepareOffline(samples: [Float](repeating: 0.25, count: sampleCount), looping: looping)
