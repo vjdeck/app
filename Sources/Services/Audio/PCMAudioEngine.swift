@@ -1318,10 +1318,14 @@ final class PCMAudioEngine {
     /// `displayTime(at:)` for a video frame shown at `time`. The waveform's
     /// frames decide which position a pause or a scratch keeps and whether
     /// the waveform reappears after a while hidden; a video frame changes
-    /// neither.
+    /// neither. While callbacks are late, as during a device switch, it waits
+    /// where the last render ends instead of running on: the player stops at
+    /// an out point by it.
     func videoFrameTime(at time: CFTimeInterval) -> Double {
+        let now = CACurrentMediaTime()
         os_unfair_lock_lock(stateLock)
-        let position = displayedPositionLocked(at: time, extrapolationMargin: Self.displayExtrapolationMargin)
+        let margin = callbacksStalledLocked(at: now) ? 0 : Self.displayExtrapolationMargin
+        let position = displayedPositionLocked(at: time, extrapolationMargin: margin)
         os_unfair_lock_unlock(stateLock)
         return max(0, position / sampleRate)
     }
@@ -1353,9 +1357,13 @@ final class PCMAudioEngine {
     /// callbacks have stalled, nothing past the last render plays, so it is
     /// held at most where that render ends. stateLock held.
     private func heldPositionLocked(at now: CFTimeInterval) -> Double {
-        let stalled = now - _renderAnchorTime > _renderAnchorDuration + Self.stalledCallbackLateness
         return displayedPositionLocked(at: max(now, _lastDisplayTarget),
-                                       extrapolationMargin: stalled ? 0 : Self.displayExtrapolationMargin)
+                                       extrapolationMargin: callbacksStalledLocked(at: now) ? 0 : Self.displayExtrapolationMargin)
+    }
+
+    /// The next render callback is overdue at `now`. stateLock held.
+    private func callbacksStalledLocked(at now: CFTimeInterval) -> Bool {
+        now - _renderAnchorTime > _renderAnchorDuration + Self.stalledCallbackLateness
     }
 
     /// The source position shown at `now`, in samples. With a margin, carried

@@ -870,29 +870,43 @@ final class PCMAudioEngineTests: XCTestCase {
         XCTAssertEqual(player.displayTime(at: renderedAt + 10), expected, accuracy: 1e-9)
     }
 
-    func testVideoFramesMoveEveryRefreshWithoutChangingWhatAPauseKeeps() {
+    func testVideoFramesMoveEveryRefreshWithoutChangingWhatAPauseKeeps() throws {
         let player = plainEngine()
         _ = player.renderOffline(frameCount: 512)
-        let renderTime = CACurrentMediaTime()
         _ = player.renderOffline(frameCount: 512)
+        let renderedAt = CACurrentMediaTime()
 
         // A video frame sits where the waveform would for the same refresh,
         // and the next one a whole refresh later, not a callback's worth.
         let refresh = 1.0 / 60
-        let first = player.videoFrameTime(at: renderTime + 0.001)
-        XCTAssertEqual(player.videoFrameTime(at: renderTime + 0.001 + refresh) - first, refresh, accuracy: 1e-9)
-
+        let first = player.videoFrameTime(at: renderedAt + 0.001)
+        let next = player.videoFrameTime(at: renderedAt + 0.001 + refresh)
         // A video frame drawn after the waveform's does not become the
         // position a pause keeps.
-        let shown = player.displayTime(at: renderTime + 0.02)
-        let videoShown = player.videoFrameTime(at: renderTime + 0.045)
+        let shown = player.displayTime(at: renderedAt + 0.02)
+        let videoShown = player.videoFrameTime(at: renderedAt + 0.045)
+        player.pause()
+        // Past one buffer since the render, callbacks count as stalled and
+        // both clocks stop at the render's end instead.
+        guard CACurrentMediaTime() - renderedAt < 0.01 else { throw XCTSkip("the machine was too busy to time this") }
+
+        XCTAssertEqual(next - first, refresh, accuracy: 1e-9)
         XCTAssertEqual(shown - first, 0.019, accuracy: 1e-9)
         XCTAssertEqual(videoShown - shown, 0.025, accuracy: 1e-9)
-        player.pause()
-        // Past one buffer and a little since the render, a pause takes the
-        // callbacks for stalled and holds where the render ended instead.
-        guard CACurrentMediaTime() - renderTime < 512 / sampleRate + 0.004 else { return }
         XCTAssertEqual(player.currentTime, shown, accuracy: 1e-9)
+    }
+
+    func testAVideoFrameWaitsAtTheRenderedEndWhileCallbacksAreLate() {
+        let player = plainEngine()
+        _ = player.renderOffline(frameCount: 512)
+        _ = player.renderOffline(frameCount: 512)
+        let renderedEnd = player.currentTime
+        // The next callback is overdue, as during a device switch.
+        Thread.sleep(forTimeInterval: 0.03)
+        let next = CACurrentMediaTime() + 0.01
+        XCTAssertEqual(player.videoFrameTime(at: next), renderedEnd, accuracy: 1e-9,
+                       "a frame past the rendered audio could stop the deck at an out point it has not reached")
+        XCTAssertGreaterThan(player.displayTime(at: next), renderedEnd, "the waveform still runs on a little")
     }
 
     func testPauseKeepsThePositionTheWaveformShows() {
