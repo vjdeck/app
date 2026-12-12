@@ -811,6 +811,20 @@ final class PCMAudioEngineTests: XCTestCase {
         XCTAssertEqual(shown, 1_000 / 44_100, accuracy: 1 / 44_100)
     }
 
+    func testTheWaveformMovesOnThroughSilencePastTheAudiosEnd() {
+        let player = engine(sampleCount: 4_096)
+        player.setMasterTempo(false)
+        player.setRate(1)
+        player.seek(to: 3_840 / 44_100)
+        _ = player.renderOffline(frameCount: 256)
+        _ = player.renderOffline(frameCount: 512)
+        XCTAssertEqual(player.offlinePositionSamples, 4_608, accuracy: 1)
+
+        // The video can run longer than its audio: no out point, so no hold.
+        let shown = player.displayState(at: CACurrentMediaTime() + 0.05, deckTempo: 1).seconds
+        XCTAssertGreaterThan(shown, 4_096 / 44_100)
+    }
+
     func testTheWaveformAppearsAtTheDeckTempoInsteadOfStretchingToIt() {
         let player = plainEngine()
         player.setOutputLatencyForTesting(0.05)

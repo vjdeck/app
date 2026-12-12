@@ -1346,11 +1346,12 @@ final class PCMAudioEngine {
         }
         _lastDisplayTarget = time
         var position = displayedPositionLocked(at: time, extrapolationMargin: Self.displayExtrapolationMargin)
-        // Past the out point (or the samples' end) forward playback is silence
-        // until the deck's stop runs, which waits while the main thread is busy;
-        // the waveform holds there instead of scrolling on.
+        // Past an out point forward playback is silence until the deck's stop
+        // runs, which waits while the main thread is busy; the waveform holds
+        // there instead of scrolling on. Audio that ends before the video is not
+        // an end: the deck plays (and loops) on through the silent tail.
         if !_isScrubbing, _playbackRate > 0 {
-            position = min(position, Double(min(_playableEndSample, sampleCount)))
+            position = min(position, Double(_playableEndSample))
         }
         let tempo = _isPlaying && !_isScrubbing
             ? _waveformTempo.value(at: outputClockLocked(at: time)) : _waveformTempoTarget
