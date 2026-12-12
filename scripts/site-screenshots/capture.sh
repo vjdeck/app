@@ -261,10 +261,16 @@ session_decks() {
   sleep 2
   press 2 "Auto Sync"
   wait_synced ${D2[1]} ${D2[2]}
-  # Auto Sync keeps trimming the rate to hold phase; take the picture when the badge
-  # shows the reference's own rate.
-  ax waitfor $P "$(deck 2)" "x1.02" 30 >/dev/null || echo "the rate badge never showed x1.02" >&2
-  shoot ${D2[1]} ${D2[2]} sync
+  # Auto Sync keeps trimming the rate to hold phase, so the badge wanders around the
+  # reference's own rate. Keep a picture only when the badge reads x1.02 right before
+  # and right after it.
+  local d2=$(deck 2) id=$(cgid ${D2[1]} ${D2[2]}) tries ok=0
+  for tries in {1..30}; do
+    ax waitfor $P $d2 "x1.02" 30 >/dev/null || break
+    screencapture -x -o -l $id "$RAW/sync.png"
+    ax find $P $d2 "x1.02" | grep -q 'value=x1\.02' && { ok=1; break; }
+  done
+  (( ok )) || echo "the rate badge never held x1.02 for a picture" >&2
   press 2 "Auto Sync"
   osc /shots/deck1/rate 0.5
   osc /shots/deck2/volume 1
