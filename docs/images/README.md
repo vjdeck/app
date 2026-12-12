@@ -1,20 +1,20 @@
 # README screenshots
 
-Captured on 2026-09-29 from the verified Release build of VJDeck 1.5.4,
-whose source tree matches main commit `1c3ef9a117b48552e495292c14754797adcfa9c6`.
+`main.png`, `master-output.png` and `playlist.png` come from the same run of
+`scripts/site-screenshots/capture.sh` that made the vjdeck.github.io images, on
+2026-12-13 with the VJDeck 1.10.0 release build. See that folder's README for how the
+app copy is isolated and driven.
 
-- `main.png`: a video deck with waveform, RATE fader and eight hot cue slots.
-- `master-output.png`: Deck 1 and Deck 2 mixed with Crossfade.
-- `playlist.png`: a demo M3U playlist containing video, PNG and PDF media.
-- `search.png`: FastFind results from an indexed demo folder.
+- `main.png`: Deck 1 with its waveform, RATE fader and the eight hot cue slots open.
+- `master-output.png`: Deck 1 and Deck 2 mixed with Wipe.
+- `playlist.png`: the Playlist window with the "Open Movies" playlist.
 
-These are direct application-window captures, without compositing or retouching.
-They were encoded as PNG without changing the decoded pixels.
-The geometric videos, audio and still images were generated specifically for
-these screenshots; they do not use third-party footage or the user's media library.
-The app ran from a temporary copy with a separate bundle identifier and home
-directory to isolate preferences, playlists and caches. Its bundle name and
-display name were changed, URL scheme registration was removed, and the copy
-was re-signed after those metadata changes. The production source and app
-implementation were unchanged. The pointer and macOS capture indicator may
-be visible as part of the original capture.
+`search.png` is older: it was captured on 2026-09-29 from VJDeck 1.5.4 and shows
+FastFind under its former name, SearchEverything. Its demo media were generated for
+that capture.
+
+The windows are direct captures. Rounded window corners are flattened onto a dark
+background, and nothing inside a window is edited.
+
+The footage is from Blender open movies, all CC BY: *Sintel* (Blender Foundation),
+*Tears of Steel* (Blender Foundation) and *Charge* (Blender Studio).
