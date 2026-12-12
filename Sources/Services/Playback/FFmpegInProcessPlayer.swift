@@ -53,11 +53,15 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     /// display link queues a stop. When the main thread was busy until after
     /// that, a loop, out point move or seek handled before the stop keeps the
     /// deck playing with no decoder; nothing else would restart it, so the video
-    /// would freeze. Resumes from the current position (the in point once past
-    /// an out point; at the file's end, looping takes it back). Main thread.
+    /// would freeze. Resumes from the current position, or from the in point
+    /// once playback is at the end. Main thread.
     private func resumeDecodingIfEnded() {
         guard state == .playing, !isReversing, !isTearingDown, !isDecodeThreadActive else { return }
-        pause()
+        if let end = playbackBounds.end, currentPlaybackTime() >= end - Self.timestampTolerance {
+            stop()
+        } else {
+            pause()
+        }
         play()
     }
 
@@ -2991,8 +2995,9 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     /// these can be queued behind other main-thread work. Each checks again: a hot
     /// cue, seek, loop or stop handled in between must not be undone.
     private func stopIfPastOutPoint() {
-        // A pause handled in between holds its position.
-        guard state == .playing else { return }
+        // A pause handled in between holds its position; a scrub in progress
+        // decides again once it ends, as the display link does.
+        guard state == .playing, !isSeekPreviewing else { return }
         if !isLooping, let end = playbackBounds.end, currentPlaybackTime() >= end {
             stop()
         } else {
