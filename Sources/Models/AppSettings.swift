@@ -131,8 +131,7 @@ final class AppSettings: ObservableObject {
     }
 
     @Published var waveformColorStyle: WaveformColorStyle = {
-        UserDefaults.standard.string(forKey: WaveformColorStyle.defaultsKey)
-            .flatMap(WaveformColorStyle.init(rawValue:)) ?? .energy
+        WaveformColorStyle.stored()
     }() {
         didSet { UserDefaults.standard.set(waveformColorStyle.rawValue, forKey: WaveformColorStyle.defaultsKey) }
     }

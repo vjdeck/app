@@ -275,10 +275,13 @@ enum WaveformZoom {
     }
 }
 
-/// How the deck waveform is colored. Both draw bass red, mids green and highs blue.
+/// How the deck waveform is colored.
 enum WaveformColorStyle: String, CaseIterable, Sendable {
-    /// The band balance sets the hue at one perceived brightness, and loudness
-    /// sets how bright it is.
+    /// Bass, mids and highs each as their own envelope, overlaid: bass blue,
+    /// mids amber, highs white. The default.
+    case threeBand
+    /// Bass red, mids green and highs blue: the band balance sets the hue at one
+    /// perceived brightness, and loudness sets how bright it is.
     case energy
     /// The band balance straight into red, green and blue, like the look before
     /// levels. The bands are now measured as filtered power, not the loudest FFT
@@ -286,6 +289,18 @@ enum WaveformColorStyle: String, CaseIterable, Sendable {
     case classic
 
     static let defaultsKey = "waveformColorStyle"
+    static let standard = WaveformColorStyle.threeBand
 
-    var shaderValue: Int32 { self == .energy ? 0 : 1 }
+    /// The stored style, or the default when none is stored or it is unknown.
+    static func stored(in defaults: UserDefaults = .standard) -> WaveformColorStyle {
+        defaults.string(forKey: defaultsKey).flatMap(WaveformColorStyle.init(rawValue:)) ?? standard
+    }
+
+    var shaderValue: Int32 {
+        switch self {
+        case .energy: 0
+        case .classic: 1
+        case .threeBand: 2
+        }
+    }
 }

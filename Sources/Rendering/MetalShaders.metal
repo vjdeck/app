@@ -782,7 +782,7 @@ struct WaveformUniforms {
     WaveformLevel coarse;
     float blend;        // 0 draws `fine`, 1 `coarse`
     float gain;
-    int colorStyle;     // 0 energy, 1 classic
+    int colorStyle;     // 0 energy, 1 classic, 2 three bands
     int hasRMS;
     int hasBands;
     int markerCount;
@@ -969,6 +969,39 @@ static float3 waveformColor(WaveformColumn column, constant WaveformUniforms &u)
     return softClip(color * mix(0.5, 1.3, loudness));
 }
 
+// Three bands: bass blue, mids amber and highs white, each its own envelope
+// drawn over the one before. Each band's share of the peak's height is its
+// amplitude over that of all three together, unweighed, so the highs, which
+// carry the least energy, stay a core inside the mids and bass.
+static float3 drawThreeBands(float3 color, WaveformColumn column, constant WaveformUniforms &u,
+                             float distance, float scale, float brightness, float alpha) {
+    float peakHeight = min(column.peak * u.gain, 1.0) * scale;
+    float total = length(column.bands);
+    // The layers are stacked opaque first, then laid over the background at
+    // `alpha` once, so dimming outside the range or in the lower half holds
+    // however many layers overlap.
+    float3 layers = color;
+    if (total <= 0) {
+        // A peak with no band measured (a web video's band analysis can miss a
+        // short transient), or silence: a gray envelope, never nothing.
+        float coverage = clamp(max(peakHeight, 0.5) - distance + 0.5, 0.0, 1.0);
+        layers = mix(layers, float3(0.55) * brightness, coverage);
+    } else {
+        float3 heights = peakHeight * column.bands / total;
+        const float3 bandColors[3] = {
+            float3(0.12, 0.40, 1.0),
+            float3(1.0, 0.62, 0.15),
+            float3(0.95, 0.95, 0.90)
+        };
+        for (int band = 0; band < 3; band++) {
+            float height = band == 0 ? max(heights[band], 0.5) : heights[band];
+            float coverage = clamp(height - distance + 0.5, 0.0, 1.0);
+            layers = mix(layers, bandColors[band] * brightness, coverage);
+        }
+    }
+    return mix(color, layers, alpha);
+}
+
 fragment float4 waveformFragment(VertexOut in [[stage_in]],
                                   constant WaveformUniforms &u [[buffer(0)]],
                                   device const WaveformBin *bins [[buffer(1)]],
@@ -1000,16 +1033,20 @@ fragment float4 waveformFragment(VertexOut in [[stage_in]],
         alpha *= spanCoverage(x, u.audioStartX, u.audioEndX);
         // Played audio, left of the playhead, is dimmer.
         float brightness = x < u.playheadX ? 0.55 : 1.0;
-        float3 fill = waveformColor(column, u) * brightness;
         float scale = midY * 0.92;
         float distance = abs(y - midY);
-        float peakHeight = max(min(column.peak * u.gain, 1.0) * scale, 0.5);
-        float peakCoverage = clamp(peakHeight - distance + 0.5, 0.0, 1.0);
-        color = mix(color, u.hasRMS != 0 ? fill * 0.6 : fill, peakCoverage * alpha);
-        if (u.hasRMS != 0) {
-            float rmsHeight = min(column.rms * u.gain, 1.0) * scale;
-            float rmsCoverage = clamp(rmsHeight - distance + 0.5, 0.0, 1.0);
-            color = mix(color, fill, rmsCoverage * alpha);
+        if (u.colorStyle == 2 && u.hasBands != 0) {
+            color = drawThreeBands(color, column, u, distance, scale, brightness, alpha);
+        } else {
+            float3 fill = waveformColor(column, u) * brightness;
+            float peakHeight = max(min(column.peak * u.gain, 1.0) * scale, 0.5);
+            float peakCoverage = clamp(peakHeight - distance + 0.5, 0.0, 1.0);
+            color = mix(color, u.hasRMS != 0 ? fill * 0.6 : fill, peakCoverage * alpha);
+            if (u.hasRMS != 0) {
+                float rmsHeight = min(column.rms * u.gain, 1.0) * scale;
+                float rmsCoverage = clamp(rmsHeight - distance + 0.5, 0.0, 1.0);
+                color = mix(color, fill, rmsCoverage * alpha);
+            }
         }
     }
 
