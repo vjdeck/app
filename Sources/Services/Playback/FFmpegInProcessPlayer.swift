@@ -2893,7 +2893,11 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
 
         // Forward playback
         let bounds = playbackBounds
-        if let end = bounds.end, !isLooping && playbackTime >= end {
+        // Stops once the audio has played to the end. The coming frame is
+        // shown up to a refresh after the audio rendered so far, so stopping
+        // by it would cut that audio off; until then the out point below
+        // holds the last frame.
+        if let end = bounds.end, !isLooping, currentPlaybackTime() >= end {
             DispatchQueue.main.async { [weak self] in self?.stop() }
             return
         }
