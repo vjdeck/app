@@ -348,13 +348,12 @@ struct SettingsView: View {
 
             Section("Waveform") {
                 Picker(selection: $settings.waveformColorStyle) {
+                    Text("3Band").tag(WaveformColorStyle.threeBand)
                     Text("Energy").tag(WaveformColorStyle.energy)
                     Text("Classic").tag(WaveformColorStyle.classic)
                 } label: {
                     Text("Colors")
-                    Text(settings.waveformColorStyle == .energy
-                         ? "Hue from bass, mids and highs; brightness from loudness"
-                         : "Bass, mids and highs as red, green and blue")
+                    Text(waveformColorStyleDescription)
                 }
             }
 
@@ -546,6 +545,14 @@ struct SettingsView: View {
         let range = DeckPlaybackRate.Range(percent: percent)
         let rates = String(format: "%.2f× – %.2f×", range.minimum, range.maximum)
         return "\(DeckPlaybackRate.reachLabel(for: range))  (\(rates))"
+    }
+
+    private var waveformColorStyleDescription: String {
+        switch settings.waveformColorStyle {
+        case .threeBand: "Bass, mids and highs as their own layers: blue, amber and white"
+        case .energy: "Hue from bass, mids and highs; brightness from loudness"
+        case .classic: "Bass, mids and highs as red, green and blue"
+        }
     }
 
     private var slowRateBinding: Binding<Float> {

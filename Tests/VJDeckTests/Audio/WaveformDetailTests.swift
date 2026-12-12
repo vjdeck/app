@@ -146,6 +146,24 @@ final class WaveformDetailTests: XCTestCase {
         XCTAssertEqual(WaveformZoom.label(2.5), "2.5s")
         XCTAssertEqual(WaveformZoom.label(10), "10s")
     }
+
+    func testThreeBandIsTheDefaultColorStyleAndAChosenStyleStays() throws {
+        let suiteName = "WaveformColorStyleTests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        XCTAssertEqual(WaveformColorStyle.stored(in: defaults), .threeBand)
+        defaults.set("energy", forKey: WaveformColorStyle.defaultsKey)
+        XCTAssertEqual(WaveformColorStyle.stored(in: defaults), .energy)
+        defaults.set("classic", forKey: WaveformColorStyle.defaultsKey)
+        XCTAssertEqual(WaveformColorStyle.stored(in: defaults), .classic)
+        defaults.set("unknown", forKey: WaveformColorStyle.defaultsKey)
+        XCTAssertEqual(WaveformColorStyle.stored(in: defaults), .threeBand)
+
+        // The shader tells the styles apart by these numbers.
+        XCTAssertEqual(WaveformColorStyle.energy.shaderValue, 0)
+        XCTAssertEqual(WaveformColorStyle.classic.shaderValue, 1)
+        XCTAssertEqual(WaveformColorStyle.threeBand.shaderValue, 2)
+    }
 }
 
 /// A cached waveform without levels, as every track cached before them has,

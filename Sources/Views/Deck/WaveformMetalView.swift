@@ -94,7 +94,7 @@ final class WaveformMetalDriver {
     private var waveform: WaveformData?
     private var waveformVersion = 0
     private var targetVisibleSeconds = WaveformZoom.defaultSeconds
-    private var colorStyle = WaveformColorStyle.energy
+    private var colorStyle = WaveformColorStyle.standard
     private var lastDrawnSpan: Double = 0
 
     /// The waveform is drawn on the time the audio plays in at the deck's
