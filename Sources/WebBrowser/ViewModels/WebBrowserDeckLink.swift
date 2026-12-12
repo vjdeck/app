@@ -103,6 +103,9 @@ final class WebBrowserDeckLink {
     // Throttled seeks for scratching and playhead drags.
     private var lastScrubSeekUptime: CFTimeInterval = 0
     private var pendingScrubSeek: Double?
+    /// The tab's `seekSerial` when the waiting seek was queued. A seek made on the tab after it
+    /// (its ± or seek bar) is newer, and the waiting one is dropped.
+    private var pendingScrubSeekSerial = 0
     private var scrubSeekTimer: Timer?
 
     // Paused Slow/Fast nudges scrub by seeking, since a page cannot play backwards.
@@ -172,6 +175,10 @@ final class WebBrowserDeckLink {
         next.waveformDebugSource = hasVideo ? tab.waveformDebugSource : nil
         #endif
 
+        if pendingScrubSeek != nil, tab.seekSerial != pendingScrubSeekSerial {
+            // Show where the tab's own seek went.
+            cancelPendingScrubSeek()
+        }
         updateClockAnchor(media: hasVideo ? media : nil, rate: tab.effectivePlaybackRate)
         state = next
         publishClock()
@@ -292,6 +299,7 @@ final class WebBrowserDeckLink {
             return
         }
         pendingScrubSeek = seconds
+        pendingScrubSeekSerial = tab?.seekSerial ?? 0
         publishClock()
         guard scrubSeekTimer == nil else { return }
         let timer = Timer(timeInterval: Self.scrubSeekInterval - elapsed, repeats: false) { [weak self] _ in
@@ -309,8 +317,10 @@ final class WebBrowserDeckLink {
         scrubSeekTimer = nil
         guard let target = pendingScrubSeek else { return }
         pendingScrubSeek = nil
-        lastScrubSeekUptime = CACurrentMediaTime()
-        tab?.seek(to: target)
+        if tab?.seekSerial == pendingScrubSeekSerial {
+            lastScrubSeekUptime = CACurrentMediaTime()
+            tab?.seek(to: target)
+        }
         publishClock()
     }
 
