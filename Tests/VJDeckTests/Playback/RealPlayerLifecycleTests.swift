@@ -131,10 +131,11 @@ final class RealPlayerLifecycleTests: XCTestCase {
         player.isLooping = false
         try await player.loadVideo(url: fixture("core-red-silent.mp4"))
         player.play()
-        // Main stays busy (as while the Web Browser starts Chromium), so no queued
-        // out-point stop runs while the decoder ends at the file's end.
+        // Main stays busy (as while the Web Browser starts Chromium) while the
+        // display link plays to the end, so the queued out-point stop never runs.
         let deadline = Date().addingTimeInterval(4)
         while player.isDecodeThreadActiveForTesting && Date() < deadline {
+            player.presentFrameForTesting()
             usleep(5_000)
         }
         XCTAssertFalse(player.isDecodeThreadActiveForTesting, "Expected the decoder to end without looping")
@@ -146,6 +147,27 @@ final class RealPlayerLifecycleTests: XCTestCase {
         XCTAssertTrue(player.isDecodeThreadActiveForTesting)
         XCTAssertGreaterThan(player.workerThreadStartCountForTesting, starts)
         XCTAssertEqual(player.playbackTimeForTesting(), 0, accuracy: 0.05)
+    }
+
+    @MainActor
+    func testTurningLoopingOnBeforeTheEndKeepsTheRestOfTheClip() async throws {
+        let player = FFmpegInProcessPlayer(loadID: 40, settingsSnapshot: settings)
+        defer { player.cleanup() }
+        player.isLooping = false
+        try await player.loadVideo(url: fixture("core-red-silent.mp4"))
+        let duration = CMTimeGetSeconds(player.duration)
+        player.play()
+        // The decoder reaches the file's end well before playback does.
+        try await waitForPlayback(player) { player.playbackTimeForTesting() >= duration / 2 }
+        let starts = player.workerThreadStartCountForTesting
+
+        player.isLooping = true
+
+        XCTAssertEqual(player.workerThreadStartCountForTesting, starts, "Looping must not restart a clip still playing")
+        XCTAssertGreaterThanOrEqual(player.playbackTimeForTesting(), duration / 2)
+        try await waitForPlayback(player) { player.completedLoopCountForTesting >= 1 }
+        guard case .playing = player.state else { return XCTFail("Expected playing after the loop") }
+        XCTAssertGreaterThanOrEqual(player.completedLoopCountForTesting, 1)
     }
 
     @MainActor

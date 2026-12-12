@@ -49,9 +49,10 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         }
     }
 
-    /// Without looping the decoder ends at the out point (or a frame queue's
-    /// worth before the file's end), and nothing restarts it once looping is
-    /// turned on, so the video would freeze. Main thread.
+    /// Without looping the decoder ends once playback reaches the end, and the
+    /// display link queues a stop. When the main thread was busy until after
+    /// that, looping turned on before the stop runs finds no decoder; nothing
+    /// else would restart it, so the video would freeze. Main thread.
     private func restartIfDecodingEnded() {
         guard state == .playing, !isReversing, !isTearingDown, !isDecodeThreadActive else { return }
         stop()
@@ -2230,11 +2231,11 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     /// Returns true if loop should continue, false to stop.
     private func handleEOF(passedRangeEndAt: Double? = nil, audioWrapped wrapHeard: Bool = false) -> Bool {
         if hasPendingDecodeSeek { return true }
-        // Without looping, a file EOF ends decoding here and the display link
-        // stops at the end. An out point still waits in case it moves later,
-        // and audio that already wrapped still takes the video with it.
-        let audioWrapPending = wrapHeard || (pcmAudio?.hasPendingLoopWrap ?? false)
-        guard isLooping || passedRangeEndAt != nil || audioWrapPending, !decodeShouldStop else { return false }
+        // Without looping, decoding still waits here until playback reaches the
+        // end (the display link stops it there): looping turned on meanwhile
+        // loops seamlessly, an out point may still move later, and audio that
+        // already wrapped still takes the video with it.
+        guard !decodeShouldStop else { return false }
 
         // Keep the last video frame visible through its display duration and
         // any remaining audio. An empty frame queue alone does not mean EOF
@@ -2258,7 +2259,6 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             } else if hasReachedPlaybackEnd(bounds) {
                 break
             }
-            if !isLooping && passedRangeEndAt == nil && !audioLoops { return false }
             Thread.sleep(forTimeInterval: 0.005)
         }
 
