@@ -11,8 +11,9 @@ final class SyphonOutputService {
     private static let allocLock = NSLock()
     private static var allocatedNumbers: Set<Int> = []
 
-    var isActive: Bool { syphonServer != nil }
-    var hasClients: Bool { syphonServer?.hasClients ?? false }
+    var isActive: Bool { currentServer() != nil }
+    /// Read on the render thread every frame, so it takes the server lock.
+    var hasClients: Bool { currentServer()?.hasClients ?? false }
     private(set) var instanceNumber: Int = 0
 
     init(device: MTLDevice) {
@@ -74,15 +75,18 @@ final class SyphonOutputService {
     }
 
     func publishFrame(texture: MTLTexture, commandBuffer: MTLCommandBuffer, flipped: Bool = false) {
-        serverLock.lock()
-        let server = syphonServer
-        serverLock.unlock()
-        guard let server = server else { return }
+        guard let server = currentServer() else { return }
         let region = NSRect(x: 0, y: 0, width: texture.width, height: texture.height)
         server.publishFrameTexture(texture, on: commandBuffer, imageRegion: region, flipped: flipped)
     }
 
     // MARK: - Private
+
+    private func currentServer() -> SyphonMetalServer? {
+        serverLock.lock()
+        defer { serverLock.unlock() }
+        return syphonServer
+    }
 
     /// Strip trailing " N" from base name to prevent "Name 1 2"
     private static func cleanBaseName(_ name: String) -> String {

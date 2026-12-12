@@ -74,7 +74,11 @@ final class MetalRenderer {
         CVMetalTextureCacheCreate(nil, nil, device, nil, &cache)
         self.textureCache = cache
 
-        guard let library = device.makeDefaultLibrary(),
+        // The bundle fallback finds the shaders when unit tests build the
+        // renderer outside the app.
+        let library = device.makeDefaultLibrary()
+            ?? (try? device.makeDefaultLibrary(bundle: Bundle(for: MetalRenderer.self)))
+        guard let library,
               let vertexFunction = library.makeFunction(name: "videoQuadVertex"),
               let atlasTileVertex = library.makeFunction(name: "atlasTileVertex"),
               let bgraFragment = library.makeFunction(name: "videoQuadFragment"),
@@ -526,6 +530,18 @@ final class MetalRenderer {
         guard stillImageTexture != nil || stillImageCacheKey != nil else { return }
         stillImageTexture = nil
         stillImageCacheKey = nil
+    }
+
+    /// Draws YUV straight into the drawable, for when nothing needs the
+    /// full-size BGRA frame that `renderYUVAndGetTexture` makes for Syphon.
+    func renderYUV(yTexture: MTLTexture, uvTexture: MTLTexture, toDrawable drawable: CAMetalDrawable, viewSize: CGSize) -> MTLCommandBuffer? {
+        let rpd = Self.renderPassDescriptor(for: drawable)
+        guard let commandBuffer = commandQueue.makeCommandBuffer(),
+              let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) else { return nil }
+        encodeYUVRender(encoder: encoder, yTexture: yTexture, uvTexture: uvTexture, viewSize: viewSize)
+        encoder.endEncoding()
+        commandBuffer.present(drawable)
+        return commandBuffer
     }
 
     func renderYUVAndGetTexture(yTexture: MTLTexture, uvTexture: MTLTexture, toDrawable drawable: CAMetalDrawable, viewSize: CGSize) -> (MTLCommandBuffer, MTLTexture)? {
