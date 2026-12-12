@@ -1315,6 +1315,17 @@ final class PCMAudioEngine {
         displayState(at: time, deckTempo: nil).seconds
     }
 
+    /// `displayTime(at:)` for a video frame shown at `time`. The waveform's
+    /// frames decide which position a pause or a scratch keeps and whether
+    /// the waveform reappears after a while hidden; a video frame changes
+    /// neither.
+    func videoFrameTime(at time: CFTimeInterval) -> Double {
+        os_unfair_lock_lock(stateLock)
+        let position = displayedPositionLocked(at: time, extrapolationMargin: Self.displayExtrapolationMargin)
+        os_unfair_lock_unlock(stateLock)
+        return max(0, position / sampleRate)
+    }
+
     /// `displayTime(at:)` and the tempo the waveform is drawn at for that
     /// frame. `deckTempo` is the deck's sustained rate (its fader or Auto
     /// Sync, not a nudge); nil keeps the last one. While playing, a change to

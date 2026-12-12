@@ -2764,8 +2764,8 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             guard let self else { return }
             let driver = AppDisplayLinkDriver(
                 label: "com.bada.VJDeck.player-display-link"
-            ) { [weak self] in
-                self?.onDisplayLink()
+            ) { [weak self] target in
+                self?.onDisplayLink(target: target)
             }
             guard self.installDisplayLink(driver, generation: generation) else {
                 driver.stop()
@@ -2850,7 +2850,8 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         }
     }
 
-    private func onDisplayLink() {
+    /// Presents the frame for the vsync at `target` (`CACurrentMediaTime` seconds).
+    private func onDisplayLink(target: CFTimeInterval) {
         guard !isSeekPreviewing else { return }
 
         if isReversing {
@@ -2884,7 +2885,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             return
         }
 
-        let playbackTime = currentPlaybackTime()
+        let playbackTime = framePlaybackTime(at: target)
 
         let time = CMTimeMakeWithSeconds(max(0, playbackTime), preferredTimescale: 600)
         currentTime = time
@@ -2938,9 +2939,24 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
 
     #if VJDECK_TESTING
     /// Drive presentation at the real playback clock without a display device.
-    func presentFrameForTesting() { onDisplayLink() }
+    func presentFrameForTesting(at target: CFTimeInterval = CACurrentMediaTime()) {
+        onDisplayLink(target: target)
+    }
     func playbackTimeForTesting() -> Double { currentPlaybackTime() }
     #endif
+
+    /// The playback time of the video frame shown at `target`. The audio clock
+    /// moves once per render callback (11.6 ms at 512 frames), so a frame picked
+    /// from it lands a callback early or late against the display's steady
+    /// 16.7 ms: 60 fps video skipped about one frame in ten and 30 fps held
+    /// frames for one or three refreshes instead of two. Carried on to the
+    /// vsync, it moves by the same amount every refresh.
+    private func framePlaybackTime(at target: CFTimeInterval) -> Double {
+        if let audio = pcmAudio {
+            return audio.videoFrameTime(at: target)
+        }
+        return currentPlaybackTime()
+    }
 
     private func currentPlaybackTime() -> Double {
         // Audio is ALWAYS the master clock

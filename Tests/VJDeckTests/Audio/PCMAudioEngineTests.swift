@@ -870,6 +870,31 @@ final class PCMAudioEngineTests: XCTestCase {
         XCTAssertEqual(player.displayTime(at: renderedAt + 10), expected, accuracy: 1e-9)
     }
 
+    func testVideoFramesMoveEveryRefreshWithoutChangingWhatAPauseKeeps() {
+        let player = plainEngine()
+        _ = player.renderOffline(frameCount: 512)
+        let renderTime = CACurrentMediaTime()
+        _ = player.renderOffline(frameCount: 512)
+
+        // A video frame sits where the waveform would for the same refresh,
+        // and the next one a whole refresh later, not a callback's worth.
+        let refresh = 1.0 / 60
+        let first = player.videoFrameTime(at: renderTime + 0.001)
+        XCTAssertEqual(player.videoFrameTime(at: renderTime + 0.001 + refresh) - first, refresh, accuracy: 1e-9)
+
+        // A video frame drawn after the waveform's does not become the
+        // position a pause keeps.
+        let shown = player.displayTime(at: renderTime + 0.02)
+        let videoShown = player.videoFrameTime(at: renderTime + 0.045)
+        XCTAssertEqual(shown - first, 0.019, accuracy: 1e-9)
+        XCTAssertEqual(videoShown - shown, 0.025, accuracy: 1e-9)
+        player.pause()
+        // Past one buffer and a little since the render, a pause takes the
+        // callbacks for stalled and holds where the render ended instead.
+        guard CACurrentMediaTime() - renderTime < 512 / sampleRate + 0.004 else { return }
+        XCTAssertEqual(player.currentTime, shown, accuracy: 1e-9)
+    }
+
     func testPauseKeepsThePositionTheWaveformShows() {
         let player = PCMAudioEngine()
         player.prepareOffline(samples: [Float](repeating: 0.25, count: 44_100))
