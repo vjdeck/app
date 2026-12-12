@@ -972,7 +972,8 @@ static float3 waveformColor(WaveformColumn column, constant WaveformUniforms &u)
 // Three bands: bass blue, mids amber and highs white, each its own envelope
 // drawn over the one before. The bands share the peak's height by how loud each
 // is beside the others, weighed so that mids and highs show as much as they
-// are heard; a band that clearly leads reaches the peak.
+// are heard; the band that leads rises close to the peak, and reaches it
+// when weighed it is at least as loud as all three together.
 static float3 drawThreeBands(float3 color, WaveformColumn column, constant WaveformUniforms &u,
                              float distance, float scale, float brightness, float alpha) {
     float peakHeight = min(column.peak * u.gain, 1.0) * scale;
