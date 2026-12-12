@@ -2898,7 +2898,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         // by it would cut that audio off; until then the out point below
         // holds the last frame.
         if let end = bounds.end, !isLooping, currentPlaybackTime() >= end {
-            DispatchQueue.main.async { [weak self] in self?.stop() }
+            DispatchQueue.main.async { [weak self] in self?.stopIfPastOutPoint() }
             return
         }
         // Hold the last frame before the out point until the loop resets the clock.
@@ -2960,6 +2960,15 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             return audio.videoFrameTime(at: target)
         }
         return currentPlaybackTime()
+    }
+
+    /// The display link keeps ticking while the main thread is busy, so several of
+    /// these can be queued behind other main-thread work. Each checks again: a hot
+    /// cue, seek, loop or stop handled in between must not be undone.
+    private func stopIfPastOutPoint() {
+        guard state != .stopped, !isLooping,
+              let end = playbackBounds.end, currentPlaybackTime() >= end else { return }
+        stop()
     }
 
     private func currentPlaybackTime() -> Double {
