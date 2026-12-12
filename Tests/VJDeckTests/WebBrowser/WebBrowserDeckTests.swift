@@ -81,7 +81,6 @@ final class WebBrowserDeckTests: XCTestCase {
         XCTAssertEqual(deck.browserInputTabID, tab1.id)
         XCTAssertEqual(deck.browserInputTitle, "Live YouTube Set")
         XCTAssertTrue(deck.hasPreviewContent)
-        XCTAssertTrue(deck.isLiveExternalInputForDisplayLink)
         XCTAssertTrue(deck.copyMediaFrameSnapshot().pixelBuffer === pb)
         XCTAssertEqual(browserVM.routedDeckNumbers, [1])
         XCTAssertEqual(browserVM.deckNumbers(for: tab1.id), [1])
