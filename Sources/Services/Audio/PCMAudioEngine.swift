@@ -108,6 +108,9 @@ final class PCMAudioEngine {
     private var _isLooping: Bool = false
     /// Samples at or after this index render as silence (a playback range's out point).
     private var _playableEndSample: Int = .max
+    /// Where the deck's playback ends (its out point, else the media's end,
+    /// which may lie past the samples); the waveform holds there.
+    private var _displayEndSample: Int = .max
     private var _masterTempo: Bool = false
     private var _playbackRate: Double = 1.0
     private var _isScrubbing: Bool = false
@@ -1346,12 +1349,12 @@ final class PCMAudioEngine {
         }
         _lastDisplayTarget = time
         var position = displayedPositionLocked(at: time, extrapolationMargin: Self.displayExtrapolationMargin)
-        // Past an out point forward playback is silence until the deck's stop
+        // Past the deck's end forward playback is silence until the deck's stop
         // runs, which waits while the main thread is busy; the waveform holds
         // there instead of scrolling on. Audio that ends before the video is not
         // an end: the deck plays (and loops) on through the silent tail.
         if !_isScrubbing, _playbackRate > 0 {
-            position = min(position, Double(_playableEndSample))
+            position = min(position, Double(_displayEndSample))
         }
         let tempo = _isPlaying && !_isScrubbing
             ? _waveformTempo.value(at: outputClockLocked(at: time)) : _waveformTempoTarget
@@ -1544,6 +1547,19 @@ final class PCMAudioEngine {
         }
         os_unfair_lock_lock(stateLock)
         _playableEndSample = endSample
+        os_unfair_lock_unlock(stateLock)
+    }
+
+    /// Where the deck's playback ends, for the waveform; nil while unknown.
+    func setDisplayEnd(seconds: Double?) {
+        let endSample: Int
+        if let seconds, seconds.isFinite {
+            endSample = Int((max(0, seconds) * sampleRate).rounded())
+        } else {
+            endSample = .max
+        }
+        os_unfair_lock_lock(stateLock)
+        _displayEndSample = endSample
         os_unfair_lock_unlock(stateLock)
     }
 

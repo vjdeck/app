@@ -802,6 +802,7 @@ final class PCMAudioEngineTests: XCTestCase {
         player.setMasterTempo(false)
         player.setRate(1)
         player.setPlayableEnd(seconds: 1_000 / 44_100)
+        player.setDisplayEnd(seconds: 1_000 / 44_100)
         player.seek(to: 644 / 44_100)
         _ = player.renderOffline(frameCount: 256)
         _ = player.renderOffline(frameCount: 200)
@@ -820,9 +821,23 @@ final class PCMAudioEngineTests: XCTestCase {
         _ = player.renderOffline(frameCount: 512)
         XCTAssertEqual(player.offlinePositionSamples, 4_608, accuracy: 1)
 
-        // The video can run longer than its audio: no out point, so no hold.
+        // The video runs longer than its audio: the deck's end lies past the samples.
+        player.setDisplayEnd(seconds: 8_192 / 44_100)
         let shown = player.displayState(at: CACurrentMediaTime() + 0.05, deckTempo: 1).seconds
         XCTAssertGreaterThan(shown, 4_096 / 44_100)
+    }
+
+    func testTheWaveformHoldsAtTheMediasEndWithoutAnOutPoint() {
+        let player = engine(sampleCount: 4_096)
+        player.setMasterTempo(false)
+        player.setRate(1)
+        player.setDisplayEnd(seconds: 4_096 / 44_100)
+        player.seek(to: 3_840 / 44_100)
+        _ = player.renderOffline(frameCount: 256)
+        _ = player.renderOffline(frameCount: 512)
+
+        let shown = player.displayState(at: CACurrentMediaTime() + 0.05, deckTempo: 1).seconds
+        XCTAssertEqual(shown, 4_096 / 44_100, accuracy: 1 / 44_100)
     }
 
     func testTheWaveformAppearsAtTheDeckTempoInsteadOfStretchingToIt() {

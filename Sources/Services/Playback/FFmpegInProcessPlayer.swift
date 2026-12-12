@@ -1363,6 +1363,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             _playbackBounds = bounds
             stateLock.unlock()
             pcmAudio?.setPlayableEnd(seconds: bounds.earlyEnd)
+            pcmAudio?.setDisplayEnd(seconds: bounds.end)
             applyAudioLoop(bounds)
         }
     }
