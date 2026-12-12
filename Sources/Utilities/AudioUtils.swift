@@ -55,8 +55,6 @@ enum AudioUtils {
     private struct CacheEntry {
         let pcm: DeckPCM
         let analysisSource: URL?
-        /// The waveform's and Auto Sync's mono, made once and then shared.
-        var analysis: [Float]?
     }
     private static var cacheByURL: [URL: CacheEntry] = [:]
     private static var inFlightByURL: [URL: InFlightExtraction] = [:]
@@ -143,9 +141,6 @@ enum AudioUtils {
 
         let extraction: FullTrackExtraction = cacheLock.withLock {
             let cached = cacheByURL[url]
-            if let analysis = cached?.analysis {
-                return .cached(analysis)
-            }
             if let cached, cached.pcm.isMono, cached.analysisSource == nil {
                 return .cached(cached.pcm.left)
             }
@@ -273,14 +268,12 @@ enum AudioUtils {
     private static func finishInFlight(for url: URL, id: UUID, samples: [Float]?) {
         cacheLock.withLock {
             guard inFlightByURL[url]?.id == id else { return }
-            if let samples {
-                if var entry = cacheByURL[url] {
-                    // Keep the deck's stereo planes; the mono rides along.
-                    entry.analysis = samples
-                    cacheByURL[url] = entry
-                } else {
-                    cacheByURL[url] = CacheEntry(pcm: DeckPCM(mono: samples), analysisSource: nil)
-                }
+            // A stereo deck's mono isn't kept: the waveform and Auto Sync
+            // ask together at load and share this result, then keep only
+            // what they derive from it, so holding it would add a third
+            // full-length plane for as long as the deck stays loaded.
+            if let samples, cacheByURL[url] == nil {
+                cacheByURL[url] = CacheEntry(pcm: DeckPCM(mono: samples), analysisSource: nil)
             }
             inFlightByURL.removeValue(forKey: url)
         }

@@ -126,19 +126,17 @@ final class AudioExtractionLifecycleTests: XCTestCase {
         XCTAssertEqual(retainedB, [0.75])
     }
 
-    func testAStereoDecksMonoIsMadeOnceAndShared() async throws {
+    func testAStereoDeckFoldsItsMonoWithoutReplacingItsPlanes() async throws {
         let url = URL(string: "vjdeck-audio:///\(UUID().uuidString)")!
         defer { AudioUtils.clearPCMCache(for: url) }
         AudioUtils.putCachedPCM(DeckPCM(left: [0.5, 0.25], right: [0.25, -0.25]), for: url)
-        let waveform = await AudioUtils.extractPCM(from: url)
-        let sync = await AudioUtils.extractPCM(from: url)
-        let first = try XCTUnwrap(waveform)
-        let second = try XCTUnwrap(sync)
-        XCTAssertEqual(first[0], 0.75 * Float(0.5).squareRoot(), accuracy: 0.000001)
-        // The waveform and Auto Sync hold one buffer, not a copy each.
-        XCTAssertEqual(first.withUnsafeBufferPointer { $0.baseAddress },
-                       second.withUnsafeBufferPointer { $0.baseAddress })
-        XCTAssertEqual(AudioUtils.playbackPCM(for: url)?.right, [0.25, -0.25])
+        for _ in 0..<2 {
+            let extracted = await AudioUtils.extractPCM(from: url)
+            let mono = try XCTUnwrap(extracted)
+            XCTAssertEqual(mono[0], 0.75 * Float(0.5).squareRoot(), accuracy: 0.000001)
+            XCTAssertEqual(mono[1], 0, accuracy: 0.000001)
+            XCTAssertEqual(AudioUtils.playbackPCM(for: url)?.right, [0.25, -0.25])
+        }
     }
 
     func testASurroundDeckWhoseFileIsGoneStillGetsAMono() async throws {
