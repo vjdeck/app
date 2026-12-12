@@ -278,6 +278,9 @@ final class PCMAudioEngineTests: XCTestCase {
                 player.setMasterTempo(false)
                 player.setRate(rate)
                 player.seek(to: 1)
+                // A paused render settles the new samples at unity gain, as
+                // the output does before playback, so the volume below ramps.
+                _ = player.renderStereoOffline(frameCount: 512)
                 if scratch {
                     player.startScratch(initialDisplacementSeconds: Double(rate) * 0.05)
                 } else {
