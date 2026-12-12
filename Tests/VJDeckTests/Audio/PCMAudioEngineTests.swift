@@ -268,6 +268,102 @@ final class PCMAudioEngineTests: XCTestCase {
         XCTAssertTrue(player.renderOffline(frameCount: 128).allSatisfy { abs($0 - 0.25) < 0.001 })
     }
 
+    func testStereoPlainReverseScratchAndGainRamp() {
+        let pcm = DeckPCM(left: sine(seconds: 2), right: sine(seconds: 2, frequency: 870, amplitude: 0.8))
+        XCTAssertEqual(pcm.peak, 0.8, accuracy: 0.00001)
+        for rate: Float in [1, 1.25, -0.75] {
+            for scratch in [false, true] {
+                let player = PCMAudioEngine()
+                player.prepareOffline(samples: pcm)
+                player.setMasterTempo(false)
+                player.setRate(rate)
+                player.seek(to: 1)
+                if scratch {
+                    player.startScratch(initialDisplacementSeconds: Double(rate) * 0.05)
+                } else {
+                    player.play()
+                }
+                let start = player.offlinePositionSamples
+                player.setVolume(0.5)
+                let output = player.renderStereoOffline(frameCount: 512)
+                for i in stride(from: 256, to: 512, by: 7) {
+                    let position = start + Double(i) * Double(rate)
+                    let gain = 1 - Float(i) / 1024
+                    for (channel, hz, amplitude) in [(output.left, 440.0, Float(0.5)), (output.right, 870.0, 0.8)] {
+                        let expected = amplitude * Float(sin(2 * .pi * hz * position / 44_100))
+                        XCTAssertEqual(channel[i], expected * gain, accuracy: 0.002, "scratch=\(scratch), rate=\(rate)")
+                    }
+                }
+            }
+        }
+    }
+
+    func testStereoLoopAndDeclickKeepBothVoicesInBalance() {
+        // The loop's head and tail have opposite signs and different stereo balances.
+        let first = [Float](repeating: 0.25, count: 22_050)
+        let second = [Float](repeating: -0.5, count: 44_100)
+        let pcm = DeckPCM(left: first + second, right: first.map { -3 * $0 } + second.map { -0.25 * $0 })
+        for looping in [true, false] {
+            let player = PCMAudioEngine()
+            player.prepareOffline(samples: pcm)
+            player.setMasterTempo(false)
+            if looping { player.setLoop(start: 0.1, end: 0.75) }
+            player.seek(to: 0.75 - 512.0 / 44_100)
+            player.play()
+            _ = player.renderStereoOffline(frameCount: 512)
+            if !looping { player.seek(to: 0.1) }
+            let fade = player.renderStereoOffline(frameCount: 512)
+            XCTAssertEqual(fade.left[0], -0.5, accuracy: 0.001)
+            XCTAssertEqual(fade.right[0], 0.125, accuracy: 0.001)
+            XCTAssertEqual(fade.left[128], -0.125, accuracy: 0.01)
+            XCTAssertEqual(fade.right[128], -0.3125, accuracy: 0.01)
+            XCTAssertEqual(fade.left[256], 0.25)
+            XCTAssertEqual(fade.right[256], -0.75)
+        }
+    }
+
+    func testStereoKeyLockLoopAndRenderedFadePreserveChannelFrequencies() {
+        let player = PCMAudioEngine()
+        player.prepareOffline(samples: DeckPCM(left: sine(seconds: 2), right: sine(seconds: 2, frequency: 880)))
+        player.setMasterTempo(true)
+        player.setRate(1.2)
+        player.setLoop(start: 0.25, end: 0.75)
+        player.seek(to: 0.7)
+        player.play()
+        var left = [Float](), right = [Float]()
+        for _ in 0..<16 {
+            let block = player.renderStereoOffline(frameCount: 512)
+            left += block.left
+            right += block.right
+        }
+        XCTAssertLessThan(player.offlinePositionSamples, 0.5 * 44_100)
+        for (samples, hz) in [(left, 440.0), (right, 880.0)] {
+            let crossings = zip(samples, samples.dropFirst()).filter { $0 <= 0 && $1 > 0 }.count
+            XCTAssertEqual(Double(crossings) * 44_100 / Double(samples.count), hz, accuracy: 12)
+            XCTAssertLessThan(largestStep(samples), 0.1)
+        }
+        player.pause()
+        let fade = player.renderStereoOffline(frameCount: 512)
+        for (channel, previous) in [(fade.left, left), (fade.right, right)] {
+            XCTAssertLessThan(abs(channel[0] - previous.last!), 0.1)
+            XCTAssertGreaterThan(channel.prefix(128).map(abs).max()!, 0.2)
+            XCTAssertTrue(channel.suffix(256).allSatisfy { $0 == 0 })
+        }
+    }
+
+    func testMonoPlaysIdenticallyOnBothChannels() {
+        for keyLock in [false, true] {
+            let player = PCMAudioEngine()
+            player.prepareOffline(samples: sine(seconds: 1))
+            player.setMasterTempo(keyLock)
+            player.setRate(1.15)
+            player.play()
+            let block = player.renderStereoOffline(frameCount: 1024)
+            XCTAssertGreaterThan(block.left.map(abs).max()!, 0.2)
+            XCTAssertLessThan(zip(block.left, block.right).map { abs($0 - $1) }.max()!, 0.00001)
+        }
+    }
+
     // MARK: - Seams
 
     private func sine(seconds: Double, frequency: Double = 440, amplitude: Float = 0.5) -> [Float] {

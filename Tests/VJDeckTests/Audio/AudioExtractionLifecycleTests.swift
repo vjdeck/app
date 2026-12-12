@@ -50,19 +50,30 @@ final class AudioExtractionLifecycleTests: XCTestCase {
         return Array(name.utf8) + withUnsafeBytes(of: length, Array.init) + payload + (payload.count.isMultiple(of: 2) ? [] : [0])
     }
 
-    private func wav(_ samples: [Float], rf64: Bool = false, extraChunk: Bool = false) -> [UInt8] {
+    private func wav(_ samples: [Float], channels: UInt8 = 1, channelMask: UInt32? = nil, rf64: Bool = false, extraChunk: Bool = false) -> [UInt8] {
         let bytes = samples.flatMap { sample in
             withUnsafeBytes(of: sample.bitPattern.littleEndian, Array.init)
         }
         let dataSize = rf64 ? [UInt8](repeating: 255, count: 4) : withUnsafeBytes(of: UInt32(bytes.count).littleEndian, Array.init)
         let metadata = extraChunk ? chunk("JUNK", [1, 2, 3]) : []
-        let format: [UInt8] = [3, 0, 1, 0, 0x44, 0xac, 0, 0, 0x10, 0xb1, 2, 0, 4, 0, 32, 0]
+        let byteRate = UInt32(channels) * 44_100 * 4
+        var format: [UInt8] = [3, 0, channels, 0, 0x44, 0xac, 0, 0]
+        format += withUnsafeBytes(of: byteRate.littleEndian, Array.init)
+        format += [channels * 4, 0, 32, 0]
+        if let channelMask {
+            // WAVE_FORMAT_EXTENSIBLE with the IEEE Float subformat.
+            format[0] = 0xfe
+            format[1] = 0xff
+            format += [22, 0, 32, 0]
+            format += withUnsafeBytes(of: channelMask.littleEndian, Array.init)
+            format += [3, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]
+        }
         let payload = chunk("fmt ", format) + metadata + Array("data".utf8) + dataSize + bytes
         let riffSize = withUnsafeBytes(of: UInt32(payload.count + 4).littleEndian, Array.init)
         return Array((rf64 ? "RF64" : "RIFF").utf8) + riffSize + Array("WAVE".utf8) + payload
     }
 
-    private func read(_ bytes: [UInt8]) throws -> [Float] {
+    private func read(_ bytes: [UInt8]) throws -> DeckPCM {
         let pipe = Pipe()
         let writing = pipe.fileHandleForWriting
         let writer = DispatchQueue.global(qos: .userInitiated)
@@ -78,8 +89,12 @@ final class AudioExtractionLifecycleTests: XCTestCase {
 
     func testStreamingWAVParserHandlesSmallWritesMetadataAndRF64() throws {
         let samples: [Float] = [0, 0.25, -0.5, 1]
-        XCTAssertEqual(try read(wav(samples, extraChunk: true)), samples)
-        XCTAssertEqual(try read(wav(samples, rf64: true)), samples)
+        XCTAssertEqual(try read(wav(samples, extraChunk: true)).left, samples)
+        XCTAssertEqual(try read(wav(samples, rf64: true)).left, samples)
+        let stereo = try read(wav(samples, channels: 2, rf64: true, extraChunk: true))
+        XCTAssertEqual(stereo.left, [0, -0.5])
+        XCTAssertEqual(stereo.right, [0.25, 1])
+        XCTAssertThrowsError(try read(wav([0.25], channels: 2)))
     }
 
     func testStreamingWAVParserRejectsTruncationAndIncompleteSamples() throws {
@@ -148,11 +163,89 @@ final class AudioExtractionLifecycleTests: XCTestCase {
         XCTAssertTrue(AudioUtils.isSyntheticPCMURL(handle))
         let loaded = await AudioUtils.extractPCM(from: handle)
         let samples = try XCTUnwrap(loaded)
+        let pcm = try XCTUnwrap(AudioUtils.playbackPCM(for: handle))
+        XCTAssertEqual(pcm.left, samples)
+        XCTAssertEqual(pcm.right, samples)
         XCTAssertEqual(samples.count, 4)
         XCTAssertEqual(samples[1], 0.25, accuracy: 0.001)
         AudioUtils.clearPCMCache(for: handle)
         let evicted = await AudioUtils.extractPCM(from: handle)
         XCTAssertNil(evicted)
+    }
+
+    func testStereoKeepsChannelsAndMatchesBothOriginalMonoDecoders() async throws {
+        let values: [Float] = [0.25, 0.5, 0.75, -0.75, 0, -0.4, 0.9, 0.8]
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).wav")
+        try Data(wav(values, channels: 2)).write(to: source)
+        defer {
+            try? FileManager.default.removeItem(at: source)
+            AudioUtils.clearPCMCache(for: source)
+            FFmpegDecoder.setExecutableForTesting(nil, for: source)
+        }
+        let executable = try BundledFFmpegForTests.executablePath()
+        FFmpegDecoder.setExecutableForTesting(executable, for: source)
+        let handle = try await FFmpegDecoder.extractAudio(from: source)
+        defer { AudioUtils.clearPCMCache(for: handle) }
+        let pcm = try XCTUnwrap(AudioUtils.playbackPCM(for: handle))
+        XCTAssertEqual(pcm.left, [0.25, 0.75, 0, 0.9])
+        XCTAssertEqual(pcm.right, [0.5, -0.75, -0.4, 0.8])
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = ["-loglevel", "error", "-i", source.path, "-vn", "-ac", "1", "-ar", "44100",
+                             "-c:a", "pcm_f32le", "-f", "wav", "-"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        try process.run()
+        let old = try FFmpegDecoder.readWAVSamplesForTesting(from: pipe.fileHandleForReading).left
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        let av = await AudioUtils.extractPCM(from: source)
+        let derived = await AudioUtils.extractPCM(from: handle)
+        let mono = try XCTUnwrap(derived)
+        XCTAssertEqual(mono.count, 4)
+        for reference in [old, try XCTUnwrap(av)] {
+            XCTAssertEqual(reference.count, mono.count)
+            for (actual, expected) in zip(mono, reference) {
+                XCTAssertEqual(actual, expected, accuracy: 0.000001)
+            }
+        }
+    }
+
+    func testSurroundIsDownmixedToStereoByFFmpeg() async throws {
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).wav")
+        try Data(wav([0.1, 0.2, 0.3, 0.4, 0.5, 0.6], channels: 6)).write(to: source)
+        defer {
+            try? FileManager.default.removeItem(at: source)
+            FFmpegDecoder.setExecutableForTesting(nil, for: source)
+        }
+        FFmpegDecoder.setExecutableForTesting(try BundledFFmpegForTests.executablePath(), for: source)
+        let handle = try await FFmpegDecoder.extractAudio(from: source)
+        defer { AudioUtils.clearPCMCache(for: handle) }
+        let pcm = try XCTUnwrap(AudioUtils.playbackPCM(for: handle))
+        XCTAssertEqual(pcm.count, 1)
+        XCTAssertEqual(try XCTUnwrap(pcm.left.first), 0.6656854, accuracy: 0.000001)
+        XCTAssertEqual(try XCTUnwrap(pcm.right.first), 0.8363961, accuracy: 0.000001)
+        XCTAssertEqual(try XCTUnwrap(pcm.analysisSamples().first), 1.062132, accuracy: 0.000001)
+    }
+
+    func testRearCenterUsesOriginalMonoMatrixWithoutReplacingStereo() async throws {
+        let source = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).wav")
+        // Front left, right, center and rear center (4.0).
+        try Data(wav([0, 0, 0, 1], channels: 4, channelMask: 0x107)).write(to: source)
+        defer {
+            try? FileManager.default.removeItem(at: source)
+            FFmpegDecoder.setExecutableForTesting(nil, for: source)
+        }
+        FFmpegDecoder.setExecutableForTesting(try BundledFFmpegForTests.executablePath(), for: source)
+        let handle = try await FFmpegDecoder.extractAudio(from: source, multichannel: true)
+        defer { AudioUtils.clearPCMCache(for: handle) }
+        let mono = await AudioUtils.extractPCM(from: handle)
+        XCTAssertEqual(try XCTUnwrap(mono?.first), 0.5, accuracy: 0.000001)
+        let pcm = try XCTUnwrap(AudioUtils.playbackPCM(for: handle))
+        XCTAssertEqual(try XCTUnwrap(pcm.left.first), 0.5, accuracy: 0.000001)
+        XCTAssertEqual(try XCTUnwrap(pcm.right.first), 0.5, accuracy: 0.000001)
+        XCTAssertEqual(try XCTUnwrap(pcm.analysisSamples().first), 0.7071068, accuracy: 0.000001)
     }
 
     func testCancellingRunningFFmpegTerminatesChildPromptly() async throws {

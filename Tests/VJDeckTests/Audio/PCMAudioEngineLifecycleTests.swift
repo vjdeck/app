@@ -712,12 +712,19 @@ final class PCMAudioEngineLifecycleTests: XCTestCase {
             var samples = [Float](repeating: -1, count: frameCount)
             var isSilence = ObjCBool(false)
             var timestamp = AudioTimeStamp()
-            samples.withUnsafeMutableBytes { bytes in
-                var buffers = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
-                    mNumberChannels: 1, mDataByteSize: UInt32(bytes.count), mData: bytes.baseAddress
-                ))
-                _ = request.render(&isSilence, &timestamp, AVAudioFrameCount(frameCount), &buffers)
+            XCTAssertEqual(request.format.channelCount, 2)
+            XCTAssertFalse(request.format.isInterleaved)
+            var right = samples
+            let buffers = AudioBufferList.allocate(maximumBuffers: 2)
+            defer { free(buffers.unsafeMutablePointer) }
+            samples.withUnsafeMutableBytes { l in
+                right.withUnsafeMutableBytes { r in
+                    buffers[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(l.count), mData: l.baseAddress)
+                    buffers[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(r.count), mData: r.baseAddress)
+                    _ = request.render(&isSilence, &timestamp, AVAudioFrameCount(frameCount), buffers.unsafeMutablePointer)
+                }
             }
+            XCTAssertEqual(samples, right)
             return (samples, isSilence.boolValue)
         }
 
@@ -844,7 +851,7 @@ final class PCMAudioEngineLifecycleTests: XCTestCase {
         let loaded = expectation(description: "engine loaded")
         DispatchQueue.global(qos: .userInitiated).async {
             box.engine?.load(
-                samples: [Float](repeating: 0.25, count: 44_100 * 4),
+                samples: DeckPCM(mono: [Float](repeating: 0.25, count: 44_100 * 4)),
                 originalPeak: 0.25,
                 normalizeAudio: false,
                 outputDevice: outputDevice

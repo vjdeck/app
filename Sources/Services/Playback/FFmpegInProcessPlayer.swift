@@ -3,7 +3,6 @@ import CoreMedia
 import CoreVideo
 import CoreGraphics
 import AVFoundation
-import Accelerate
 import AppKit
 
 /// In-process video player using libavcodec directly.
@@ -72,7 +71,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     private var sourceURL: URL?
     private var audioURL: URL?
     #if VJDECK_TESTING
-    var makeOfflineAudioEngineForTesting: (([Float]) -> PCMAudioEngine)?
+    var makeOfflineAudioEngineForTesting: ((DeckPCM) -> PCMAudioEngine)?
     var audioReadyGateForTesting: ((URL) async -> Void)?
     private var completedLoopsForTesting = 0
     var completedLoopCountForTesting: Int { stateLock.withLock { completedLoopsForTesting } }
@@ -342,7 +341,20 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         // assign self.audioURL *before* the cancellation check so cleanup() on a
         // subsequent load (or deinit) can reliably evict the cache entry even if
         // the rest of loadVideo throws out via cancellation.
-        let audioURL = try? await FFmpegDecoder.extractAudio(from: url)
+        let metadata = libavLock.withLock { () -> (duration: Double?, multichannel: Bool) in
+            guard let formatCtx else { return (nil, false) }
+            let format = formatCtx.pointee
+            // Let FFmpeg keep its automatic stream selection, including on files
+            // with several audio tracks. A possible surround track needs its own mix.
+            let multichannel = (0..<Int(format.nb_streams)).contains { index in
+                guard let params = format.streams[index]?.pointee.codecpar else { return false }
+                return params.pointee.codec_type == AVMEDIA_TYPE_AUDIO && params.pointee.ch_layout.nb_channels > 2
+            }
+            return (Self.formatDurationSeconds(format.duration), multichannel)
+        }
+        let audioURL = try? await FFmpegDecoder.extractAudio(
+            from: url, estimatedDuration: metadata.duration, multichannel: metadata.multichannel
+        )
         self.audioURL = audioURL
         try Task.checkCancellation()
         var audioDurationSec: Double?
@@ -350,13 +362,12 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             try Task.checkCancellation()
             delegate?.playerDidExtractAudio(audioURL, loadID: loadID)
 
-            let pcmOpt = await AudioUtils.extractPCM(from: audioURL)
+            let pcmOpt = AudioUtils.playbackPCM(for: audioURL)
             try Task.checkCancellation()
             if let pcm = pcmOpt {
                 audioDurationSec = Self.validDurationSeconds(Double(pcm.count) / 44100.0)
                 print("[Audio] PCM: \(pcm.count) samples (\(String(format: "%.1f", Double(pcm.count) / 44100))s)")
-                var absMax: Float = 0
-                vDSP_maxmgv(pcm, 1, &absMax, vDSP_Length(pcm.count))
+                let absMax = pcm.peak
                 let peak = absMax > 1e-6 ? absMax : Float(1.0)
 
                 let engine: PCMAudioEngine

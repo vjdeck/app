@@ -46,7 +46,7 @@ final class VideoPlayerService: @unchecked Sendable {
     private var preferredDisplayID: CGDirectDisplayID?
     private var registeredDisplayPlayer: FFmpegInProcessPlayer?
     #if VJDECK_TESTING
-    var makeOfflineAudioEngineForTesting: (([Float]) -> PCMAudioEngine)?
+    var makeOfflineAudioEngineForTesting: ((DeckPCM) -> PCMAudioEngine)?
     var audioReadyGateForTesting: ((URL) async -> Void)?
     var currentAudioEngineForTesting: PCMAudioEngine? { libPlayer?.pcmAudio }
     #endif
