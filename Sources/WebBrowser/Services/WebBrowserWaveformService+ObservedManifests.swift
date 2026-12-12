@@ -402,19 +402,22 @@ extension WebBrowserWaveformService {
         fetcher: WebBrowserInMemoryFetcher
     ) async -> WebBrowserAnalyzedAudio? {
         guard BilibiliPlayInfoParser.isBilibiliHost(pageURL.host) else { return nil }
-        let candidates = playInfos
-            .compactMap { info in info.match(for: pageURL).map { (info: info, match: $0) } }
-            .sorted { lhs, rhs in
-                lhs.match != rhs.match ? lhs.match < rhs.match : lhs.info.observedAt > rhs.info.observedAt
-            }
-            .map(\.info)
+        var candidates: [(info: WebBrowserObservedPlayInfo, match: BilibiliPlayInfoParser.Match)] = []
+        for info in playInfos {
+            guard let match = info.match(for: pageURL) else { continue }
+            candidates.append((info, match))
+        }
+        candidates.sort { lhs, rhs in
+            if lhs.match != rhs.match { return lhs.match < rhs.match }
+            return lhs.info.observedAt > rhs.info.observedAt
+        }
         let headers = [
             "Range": Self.bilibiliAudioRangeHeader,
             "Referer": Self.stripFragment(from: pageURL).absoluteString
         ]
         var attemptedURLs: Set<String> = []
 
-        for playInfo in candidates {
+        for (playInfo, _) in candidates {
             guard !Task.isCancelled else { return nil }
             guard let plan = BilibiliPlayInfoParser.parse(data: playInfo.body),
                   Self.isManifestDurationCompatible(declared: plan.declaredDuration, browser: browserDuration) else {
