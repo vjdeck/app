@@ -34,9 +34,35 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     var isLooping: Bool {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _isLooping }
         set {
-            stateLock.lock(); _isLooping = newValue; stateLock.unlock()
+            stateLock.lock()
+            let turnedOn = newValue && !_isLooping
+            _isLooping = newValue
+            stateLock.unlock()
             syncAudioLoop()
+            if turnedOn {
+                if Thread.isMainThread {
+                    resumeDecodingIfEnded()
+                } else {
+                    DispatchQueue.main.async { [weak self] in self?.resumeDecodingIfEnded() }
+                }
+            }
         }
+    }
+
+    /// Without looping the decoder ends once playback reaches the end, and the
+    /// display link queues a stop. When the main thread was busy until after
+    /// that, a loop, out point move or seek handled before the stop keeps the
+    /// deck playing with no decoder; nothing else would restart it, so the video
+    /// would freeze. Resumes from the current position, or from the in point
+    /// once playback is at the end. Main thread.
+    private func resumeDecodingIfEnded() {
+        guard state == .playing, !isReversing, !isTearingDown, !isDecodeThreadActive else { return }
+        if let end = playbackBounds.end, currentPlaybackTime() >= end - Self.timestampTolerance {
+            stop()
+        } else {
+            pause()
+        }
+        play()
     }
 
     // libav state
@@ -78,6 +104,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     var audioURLForTesting: URL? { audioURL }
     private var workerThreadStartsForTesting = 0
     var workerThreadStartCountForTesting: Int { stateLock.withLock { workerThreadStartsForTesting } }
+    var isDecodeThreadActiveForTesting: Bool { isDecodeThreadActive }
     #endif
     private let scrubRefinementQueue = DispatchQueue(label: "com.bada.VJDeck.scrub-refinement", qos: .userInitiated)
 
@@ -2210,11 +2237,11 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     /// Returns true if loop should continue, false to stop.
     private func handleEOF(passedRangeEndAt: Double? = nil, audioWrapped wrapHeard: Bool = false) -> Bool {
         if hasPendingDecodeSeek { return true }
-        // Without looping, a file EOF ends decoding here and the display link
-        // stops at the end. An out point still waits in case it moves later,
-        // and audio that already wrapped still takes the video with it.
-        let audioWrapPending = wrapHeard || (pcmAudio?.hasPendingLoopWrap ?? false)
-        guard isLooping || passedRangeEndAt != nil || audioWrapPending, !decodeShouldStop else { return false }
+        // Without looping, decoding still waits here until playback reaches the
+        // end (the display link stops it there): looping turned on meanwhile
+        // loops seamlessly, an out point may still move later, and audio that
+        // already wrapped still takes the video with it.
+        guard !decodeShouldStop else { return false }
 
         // Keep the last video frame visible through its display duration and
         // any remaining audio. An empty frame queue alone does not mean EOF
@@ -2238,7 +2265,6 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             } else if hasReachedPlaybackEnd(bounds) {
                 break
             }
-            if !isLooping && passedRangeEndAt == nil && !audioLoops { return false }
             Thread.sleep(forTimeInterval: 0.005)
         }
 
@@ -2886,19 +2912,22 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         }
 
         let playbackTime = framePlaybackTime(at: target)
+        let bounds = playbackBounds
+        // Without looping the deck never plays past its out point, so the time
+        // reported until the queued stop runs stays at it.
+        let reportedTime = isLooping ? playbackTime : bounds.end.map { min(playbackTime, $0) } ?? playbackTime
 
-        let time = CMTimeMakeWithSeconds(max(0, playbackTime), preferredTimescale: 600)
+        let time = CMTimeMakeWithSeconds(max(0, reportedTime), preferredTimescale: 600)
         currentTime = time
         delegate?.playerDidUpdateTime(time, loadID: loadID)
 
         // Forward playback
-        let bounds = playbackBounds
         // Stops once the audio has played to the end. The coming frame is
         // shown up to a refresh after the audio rendered so far, so stopping
         // by it would cut that audio off; until then the out point below
         // holds the last frame.
         if let end = bounds.end, !isLooping, currentPlaybackTime() >= end {
-            DispatchQueue.main.async { [weak self] in self?.stop() }
+            DispatchQueue.main.async { [weak self] in self?.stopIfPastOutPoint() }
             return
         }
         // Hold the last frame before the out point until the loop resets the clock.
@@ -2960,6 +2989,20 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             return audio.videoFrameTime(at: target)
         }
         return currentPlaybackTime()
+    }
+
+    /// The display link keeps ticking while the main thread is busy, so several of
+    /// these can be queued behind other main-thread work. Each checks again: a hot
+    /// cue, seek, loop or stop handled in between must not be undone.
+    private func stopIfPastOutPoint() {
+        // A pause handled in between holds its position; a scrub in progress
+        // decides again once it ends, as the display link does.
+        guard state == .playing, !isSeekPreviewing else { return }
+        if !isLooping, let end = playbackBounds.end, currentPlaybackTime() >= end {
+            stop()
+        } else {
+            resumeDecodingIfEnded()
+        }
     }
 
     private func currentPlaybackTime() -> Double {

@@ -136,6 +136,12 @@ final class PlayerViewModel: ObservableObject {
     /// render threads.
     nonisolated(unsafe) private var expectedCallbackLoadID: Int?
     private let expectedCallbackLock = NSLock()
+    /// Video-only clock: the newest time from the display link, and whether a
+    /// main-actor update is already queued to apply it.
+    nonisolated(unsafe) private var latestVideoClockTime: Double = 0
+    nonisolated(unsafe) private var latestVideoClockLoadID = 0
+    nonisolated(unsafe) private var videoClockUpdateQueued = false
+    private let videoClockLock = NSLock()
     private let webVideoDownloadService: WebVideoDownloadService
 
     // Syphon input
@@ -2475,9 +2481,25 @@ extension PlayerViewModel: VideoPlayerServiceDelegate {
         guard acceptsCallback(loadID: loadID) else { return }
         // Fallback for video-only (no audio engine)
         guard playerService.audioCurrentTime == nil else { return }
+        // The display link keeps ticking while the main thread is busy. One queued
+        // update applies the newest time, so a backlog of older times cannot land
+        // after a hot cue or seek handled in the meantime.
+        videoClockLock.lock()
+        latestVideoClockTime = CMTimeGetSeconds(time)
+        latestVideoClockLoadID = loadID
+        let alreadyQueued = videoClockUpdateQueued
+        videoClockUpdateQueued = true
+        videoClockLock.unlock()
+        guard !alreadyQueued else { return }
         Task { @MainActor [weak self] in
-            guard let self, self.acceptsCallback(loadID: loadID) else { return }
-            self.playbackClock.advance(to: CMTimeGetSeconds(time))
+            guard let self else { return }
+            self.videoClockLock.lock()
+            let seconds = self.latestVideoClockTime
+            let latestLoadID = self.latestVideoClockLoadID
+            self.videoClockUpdateQueued = false
+            self.videoClockLock.unlock()
+            guard self.acceptsCallback(loadID: latestLoadID) else { return }
+            self.playbackClock.advance(to: seconds)
         }
     }
 
