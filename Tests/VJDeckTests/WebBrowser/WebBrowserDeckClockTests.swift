@@ -314,6 +314,31 @@ final class WebBrowserDeckClockLinkTests: XCTestCase {
         deck.disconnectBrowserInput()
         XCTAssertTrue(tab.deckClocks.isEmpty)
     }
+
+    func testASeekOnTheTabWinsOverAScratchSeekStillWaiting() throws {
+        report(playing: false, time: 31.0, precise: (31.0, Date().timeIntervalSince1970, false))
+        let link = WebBrowserDeckLink(tab: tab) { _ in }
+        defer { link.invalidate() }
+        let now = CACurrentMediaTime()
+        link.scrubSeek(toSeconds: 40, now: now)
+        link.scrubSeek(toSeconds: 41, now: now)  // within the throttle: waits
+
+        // The playback bar's + steps on from where the scratch was going. The link reads the
+        // tab before the throttle's timer fires, and shows the step.
+        tab.seekBy(5)
+        link.refresh()
+        XCTAssertEqual(link.clock.reading(atUptime: CACurrentMediaTime())?.seconds, 46)
+        link.flushScrubSeek()
+        XCTAssertEqual(tab.detectedMedia?.currentTime, 46, "the waiting scratch seek is not sent")
+
+        // The timer can also fire first.
+        link.scrubSeek(toSeconds: 50, now: now)  // still within the throttle: waits
+        tab.seekBy(5)
+        link.flushScrubSeek()
+        XCTAssertEqual(tab.detectedMedia?.currentTime, 55, "the waiting scratch seek is not sent")
+        link.refresh()
+        XCTAssertEqual(link.clock.reading(atUptime: CACurrentMediaTime())?.seconds, 55)
+    }
 }
 
 private final class ClockRecordingPageController: WebBrowserPageController {

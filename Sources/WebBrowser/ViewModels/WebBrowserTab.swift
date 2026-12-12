@@ -148,7 +148,7 @@ final class WebBrowserTab: Identifiable, ObservableObject {
     private var lastSeekTargetTime: Double?
     private var lastSeekUptimeNs: UInt64 = 0
     /// Numbers each seek sent to the page, which echoes the latest one with its exact times.
-    private var seekSerial = 0
+    private(set) var seekSerial = 0
     /// A seek whose exact times have not come back yet; older ones are set aside until then.
     private var pendingClockSeek: (serial: Int, uptimeNs: UInt64)?
     private var lastRateEditUptimeNs: UInt64 = 0
