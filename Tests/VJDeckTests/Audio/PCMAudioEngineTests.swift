@@ -122,6 +122,31 @@ final class PCMAudioEngineTests: XCTestCase {
         }
     }
 
+    /// A pure tone's next sample follows from its last two; how far the
+    /// samples stray from that shows a jump.
+    private func largestBreak(_ samples: [Float], omega: Double) -> Float {
+        let k = Float(2 * cos(omega))
+        return (1..<(samples.count - 1)).map { abs(samples[$0 + 1] - k * samples[$0] + samples[$0 - 1]) }.max() ?? 0
+    }
+
+    func testSwitchingBetweenOneXAndVarispeedOffAWholeSampleDoesNotJump() {
+        // A 3 kHz tone moves 0.21 radians in half a sample: a jump that size
+        // breaks it by up to 0.1. A crossfade breaks it by under 0.003.
+        let omega = 2 * Double.pi * 3_000 / 44_100
+        let samples = (0..<44_100).map { 0.5 * Float(sin(Double($0) * omega)) }
+        for (from, to): (Float, Float) in [(1.0075, 1), (1, 1.0075)] {
+            for offset in 0..<8 {
+                let player = varispeed(samples, start: 8_000.5 + Double(offset) * 7.3, rate: from)
+                var output = player.renderOffline(frameCount: 256)
+                let switchedAt = player.offlinePositionSamples
+                player.setRate(to)
+                output += player.renderOffline(frameCount: 512)
+                XCTAssertLessThan(largestBreak(output, omega: omega), 0.006,
+                                  "\(from)x to \(to)x at \(switchedAt)")
+            }
+        }
+    }
+
     private func engine(sampleCount: Int = 1_000_000, looping: Bool = false) -> PCMAudioEngine {
         let player = PCMAudioEngine()
         player.prepareOffline(samples: [Float](repeating: 0.25, count: sampleCount), looping: looping)
