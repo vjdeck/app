@@ -539,6 +539,29 @@ final class PCMAudioEngineLifecycleTests: XCTestCase {
         XCTAssertEqual(output.currentDevice, 20)
     }
 
+    // MARK: - Levels
+
+    /// Decks used to reach the main mixer as mono, which spread them over
+    /// both channels at -3 dB each. A mono deck and a normalized peak keep
+    /// that level; a stereo deck plays its channels as they are.
+    func testDecksPlayAtTheLevelTheMonoMixGaveThem() {
+        let spread = Float(0.5).squareRoot()
+        let tone = Self.quarterLevel
+        let cases: [(name: String, pcm: DeckPCM, normalize: Bool, level: Float)] = [
+            ("mono", DeckPCM(mono: tone), false, 0.25 * spread),
+            ("stereo", DeckPCM(left: tone, right: tone), false, 0.25),
+            ("normalized mono", DeckPCM(mono: tone), true, spread),
+            ("normalized stereo", DeckPCM(left: tone, right: tone), true, spread),
+        ]
+        for item in cases {
+            let factory = FakeOutputFactory()
+            let engine = makeLoadedEngine(factory: factory, samples: item.pcm, normalizeAudio: item.normalize)
+            engine.play()
+            let samples = factory.output.render(frameCount: 512).samples
+            XCTAssertEqual(Array(samples[256...]), [Float](repeating: item.level, count: 256), item.name)
+        }
+    }
+
     // MARK: - Objective-C exceptions
 
     func testEngineStartExceptionIsReturnedAsAnError() {
@@ -835,7 +858,9 @@ final class PCMAudioEngineLifecycleTests: XCTestCase {
         factory: FakeOutputFactory,
         devices: FakeAudioDeviceQuery = FakeAudioDeviceQuery(defaultOutputDeviceID: 1),
         outputDevice: AudioDeviceSelection = .systemDefault,
-        restartRetryDelay: TimeInterval = PCMAudioEngineLifecycleTests.lateRetryDelay
+        restartRetryDelay: TimeInterval = PCMAudioEngineLifecycleTests.lateRetryDelay,
+        samples: DeckPCM = DeckPCM(mono: PCMAudioEngineLifecycleTests.quarterLevel),
+        normalizeAudio: Bool = false
     ) -> PCMAudioEngine {
         addTeardownBlock {
             XCTAssertEqual(factory.setDevicesWhileRunning, 0, "setDevice ran while the output was running")
@@ -851,9 +876,9 @@ final class PCMAudioEngineLifecycleTests: XCTestCase {
         let loaded = expectation(description: "engine loaded")
         DispatchQueue.global(qos: .userInitiated).async {
             box.engine?.load(
-                samples: DeckPCM(mono: [Float](repeating: 0.25, count: 44_100 * 4)),
-                originalPeak: 0.25,
-                normalizeAudio: false,
+                samples: samples,
+                originalPeak: samples.peak,
+                normalizeAudio: normalizeAudio,
                 outputDevice: outputDevice
             )
             box.engine = nil
@@ -916,9 +941,13 @@ final class PCMAudioEngineLifecycleTests: XCTestCase {
         RunLoop.current.run(until: Date().addingTimeInterval(seconds))
     }
 
+    /// Four seconds at a quarter of full scale.
+    private static let quarterLevel = [Float](repeating: 0.25, count: 44_100 * 4)
+
     /// What the loaded engine renders at unity rate and volume.
     private static func loadedSamples(_ count: Int) -> [Float] {
-        [Float](repeating: 0.25, count: count)
+        // A mono deck plays at the -3 dB the main mixer used to spread it at.
+        [Float](repeating: 0.25 * Float(0.5).squareRoot(), count: count)
     }
 
     /// Playback that starts, or resumes on a new device, fades in from

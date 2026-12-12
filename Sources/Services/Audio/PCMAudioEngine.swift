@@ -85,6 +85,15 @@ final class PCMAudioEngine {
 
     // Original peak for normalize toggle
     private(set) var originalPeak: Float = 1.0
+    /// Before decks played in stereo, the main mixer spread every deck's mono
+    /// over both channels at equal power, -3 dB each. A mono source keeps that
+    /// level, and normalizing keeps its -3 dBFS peak, so decks stay as loud
+    /// as they were.
+    private static let monoSpreadLevel = Float(0.5).squareRoot()
+    /// The level a normalized deck's peak plays at. Under stateLock.
+    private var normalizedPeakLevel: Float = 1
+    /// The gain an unnormalized deck plays at. Under stateLock.
+    private var unnormalizedLevel: Float = 1
     /// Written on the lifecycle queue after each start and read by the
     /// playback clock, so it changes only under stateLock.
     private var outputLatency: Double = 0
@@ -94,7 +103,7 @@ final class PCMAudioEngine {
     private var _position: Double = 0
     private var _rate: Double = 1.0
     private var _volume: Float = 1.0
-    private var _gain: Float = 1.0      // 1 / originalPeak when normalized, 1.0 when not
+    private var _gain: Float = 1.0      // normalizedPeakLevel / originalPeak when normalized, unnormalizedLevel when not
     private var _isPlaying: Bool = false
     private var _isLooping: Bool = false
     /// Samples at or after this index render as silence (a playback range's out point).
@@ -259,13 +268,14 @@ final class PCMAudioEngine {
     /// so later switches and restarts queue behind it and the output latency
     /// is known on return: call it off the main thread.
     func load(samples: DeckPCM, originalPeak: Float, normalizeAudio: Bool, outputDevice: AudioDeviceSelection) {
-        replaceSamples(samples, originalPeak: originalPeak, normalizeAudio: normalizeAudio)
+        replaceSamples(samples, originalPeak: originalPeak, normalizeAudio: normalizeAudio, keepsMonoMixLevel: true)
         lifecycleQueue.sync {
             if output == nil { setUpOutput(outputDevice: outputDevice) }
         }
     }
 
-    private func replaceSamples(_ samples: DeckPCM, originalPeak: Float, normalizeAudio: Bool) {
+    private func replaceSamples(_ samples: DeckPCM, originalPeak: Float, normalizeAudio: Bool,
+                                keepsMonoMixLevel: Bool) {
         var oldSamples: DeckPCM?
 
         os_unfair_lock_lock(stateLock)
@@ -276,7 +286,9 @@ final class PCMAudioEngine {
         _position = 0
         _positionGeneration &+= 1
         _stretchInputRemainder = 0
-        _gain = normalizeAudio && originalPeak > 0 ? 1.0 / originalPeak : 1.0
+        normalizedPeakLevel = keepsMonoMixLevel ? Self.monoSpreadLevel : 1
+        unnormalizedLevel = keepsMonoMixLevel && samples.isMono ? Self.monoSpreadLevel : 1
+        _gain = gainLocked(normalized: normalizeAudio)
         _pendingStretchReset = true
         _latencyDisplay = false
         _samplesGeneration &+= 1
@@ -692,10 +704,12 @@ final class PCMAudioEngine {
         os_unfair_lock_unlock(stateLock)
 
         if samplesGeneration != voiceSamplesGeneration {
-            // The samples an earlier voice read are gone.
+            // The samples an earlier voice read are gone. The new ones fade
+            // in from silence, so their level applies at once.
             voiceSamplesGeneration = samplesGeneration
             lastVoice = nil
             outputFader.reset()
+            lastGain = gain
         }
 
         // Pick what plays in this callback.
@@ -1542,8 +1556,12 @@ final class PCMAudioEngine {
 
     func setNormalize(_ enabled: Bool) {
         os_unfair_lock_lock(stateLock)
-        _gain = enabled && originalPeak > 0 ? 1.0 / originalPeak : 1.0
+        _gain = gainLocked(normalized: enabled)
         os_unfair_lock_unlock(stateLock)
+    }
+
+    private func gainLocked(normalized: Bool) -> Float {
+        normalized && originalPeak > 0 ? normalizedPeakLevel / originalPeak : unnormalizedLevel
     }
 
     // MARK: - Scratch
@@ -1651,7 +1669,8 @@ final class PCMAudioEngine {
     }
 
     func prepareOffline(samples: DeckPCM, looping: Bool = false) {
-        replaceSamples(samples, originalPeak: 1, normalizeAudio: false)
+        // Unity gain, so tests read the samples' own level.
+        replaceSamples(samples, originalPeak: 1, normalizeAudio: false, keepsMonoMixLevel: false)
         isLooping = looping
         if stretchCtx == nil {
             stretchCtx = SignalsmithStretchCreate(2, sampleRate, true)
