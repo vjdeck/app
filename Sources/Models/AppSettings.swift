@@ -136,6 +136,14 @@ final class AppSettings: ObservableObject {
         didSet { UserDefaults.standard.set(waveformColorStyle.rawValue, forKey: WaveformColorStyle.defaultsKey) }
     }
 
+    @Published var waveformPlayheadPosition: WaveformPlayheadPosition = {
+        WaveformPlayheadPosition.stored()
+    }() {
+        didSet {
+            UserDefaults.standard.set(waveformPlayheadPosition.rawValue, forKey: WaveformPlayheadPosition.defaultsKey)
+        }
+    }
+
     @Published var masterTempo: Bool = {
         let ud = UserDefaults.standard
         return ud.object(forKey: "masterTempo") != nil ? ud.bool(forKey: "masterTempo") : true

@@ -59,8 +59,10 @@ final class WaveformMetalView: NSView {
     override var isOpaque: Bool { true }
 
     /// `visibleSeconds` is the audio the strip spans at 1×; the drawn span eases toward it.
-    func update(waveform: WaveformData, visibleSeconds: Double, colorStyle: WaveformColorStyle) {
-        driver.update(waveform: waveform, visibleSeconds: visibleSeconds, colorStyle: colorStyle)
+    func update(waveform: WaveformData, visibleSeconds: Double, colorStyle: WaveformColorStyle,
+                playheadFraction: Double) {
+        driver.update(waveform: waveform, visibleSeconds: visibleSeconds, colorStyle: colorStyle,
+                      playheadFraction: playheadFraction)
     }
 
     /// The seconds of audio the last frame spanned, after the zoom's easing and the tempo.
@@ -95,6 +97,7 @@ final class WaveformMetalDriver {
     private var waveformVersion = 0
     private var targetVisibleSeconds = WaveformZoom.defaultSeconds
     private var colorStyle = WaveformColorStyle.standard
+    private var playheadFraction = WaveformPlayheadPosition.standard.fraction
     private var lastDrawnSpan: Double = 0
 
     /// The waveform is drawn on the time the audio plays in at the deck's
@@ -154,7 +157,8 @@ final class WaveformMetalDriver {
     /// A pixel position the shader draws nothing at.
     static let offscreen: Float = 1e9
 
-    func update(waveform newWaveform: WaveformData, visibleSeconds: Double, colorStyle newStyle: WaveformColorStyle) {
+    func update(waveform newWaveform: WaveformData, visibleSeconds: Double, colorStyle newStyle: WaveformColorStyle,
+                playheadFraction newFraction: Double) {
         lock.lock()
         if waveform != newWaveform {
             // Normalize changes only the gain over a file's levels: no new upload.
@@ -163,6 +167,7 @@ final class WaveformMetalDriver {
         }
         targetVisibleSeconds = visibleSeconds
         colorStyle = newStyle
+        playheadFraction = newFraction
         lock.unlock()
     }
 
@@ -230,6 +235,7 @@ final class WaveformMetalDriver {
         let version = waveformVersion
         let targetSeconds = targetVisibleSeconds
         let style = colorStyle
+        let fraction = playheadFraction
         // A web video's peaks are normalized already.
         let gain = waveform?.detail != nil ? waveform?.detailGain ?? 1 : 1
         lock.unlock()
@@ -294,14 +300,14 @@ final class WaveformMetalDriver {
         let curCuePointRaw: Double = renderSnapshot?.cuePoint ?? -1
         let curRange = renderSnapshot?.playbackRange
 
-        // The strip spans `seconds × tempo` of audio with the playhead in the
-        // middle; every pixel covers `secondsPerPixel` of it.
+        // The strip spans `seconds × tempo` of audio with the playhead
+        // `fraction` of the way across; every pixel covers `secondsPerPixel` of it.
         let span = seconds * tempo
         lock.lock()
         lastDrawnSpan = span
         lock.unlock()
         let secondsPerPixel = span / Double(w)
-        let playheadX = Double(w) / 2
+        let playheadX = Double(w) * fraction
         // A web tab can report a live stream's duration as infinite.
         let playhead = playheadSeconds.isFinite ? playheadSeconds : 0
         let leftSeconds = playhead - playheadX * secondsPerPixel
