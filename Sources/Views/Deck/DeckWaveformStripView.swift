@@ -36,8 +36,11 @@ final class DeckWaveformStripView: NSView {
     private let fastIndicator = DeckWaveformStripView.indicator("▶")
     let hint = DeckHintOverlayView(cornerRadius: 4, opacity: 0.75)
     let zoomLabel = NSTextField(labelWithString: "")
-    let zoomOutButton = DeckWaveformStripView.zoomButton("minus")
-    let zoomInButton = DeckWaveformStripView.zoomButton("plus")
+    /// − and +, drawn like the Playlist window's toolbar buttons.
+    let zoomOutButton = ToolbarControlButton(symbol: "minus", pointSize: 10, weight: .medium,
+                                             size: DeckWaveformStripView.zoomButtonSize)
+    let zoomInButton = ToolbarControlButton(symbol: "plus", pointSize: 10, weight: .medium,
+                                            size: DeckWaveformStripView.zoomButtonSize)
     private var zoomLabelHide: DispatchWorkItem?
 
     init(player: PlayerViewModel, midi: MIDIViewModel, waveform: AnyPublisher<WaveformData?, Never>) {
@@ -61,10 +64,8 @@ final class DeckWaveformStripView: NSView {
         zoomLabel.font = .monospacedSystemFont(ofSize: 10, weight: .semibold)
         zoomLabel.textColor = .white.withAlphaComponent(0.5)
         zoomLabel.alphaValue = 0
-        zoomOutButton.target = self
-        zoomOutButton.action = #selector(zoomOut)
-        zoomInButton.target = self
-        zoomInButton.action = #selector(zoomIn)
+        zoomOutButton.onPress = { [weak self] in self?.changeZoom(steps: 1) }
+        zoomInButton.onPress = { [weak self] in self?.changeZoom(steps: -1) }
 
         hint.setContent(DeckHintColumnsView(columns: [
             DeckHintColumnsView.column([
@@ -103,16 +104,7 @@ final class DeckWaveformStripView: NSView {
         return label
     }
 
-    private static func zoomButton(_ symbol: String) -> NSButton {
-        let button = NSButton(frame: NSRect(x: 0, y: 0, width: 22, height: 22))
-        button.isBordered = false
-        button.focusRingType = .none
-        button.refusesFirstResponder = true
-        button.image = SymbolImageCache.image(symbol, pointSize: 9, weight: .bold)
-        button.imagePosition = .imageOnly
-        button.contentTintColor = .white.withAlphaComponent(0.4)
-        return button
-    }
+    private static let zoomButtonSize = PlaylistWindowLayout.toolbarButtonSize
 
     // MARK: Model
 
@@ -212,23 +204,22 @@ final class DeckWaveformStripView: NSView {
                                  y: ((height - size.height) / 2).rounded(),
                                  width: size.width, height: size.height)
         }
-        zoomInButton.frame = NSRect(x: width - 22, y: 0, width: 22, height: 22)
-        zoomOutButton.frame = NSRect(x: width - 44, y: 0, width: 22, height: 22)
+        let button = Self.zoomButtonSize
+        zoomInButton.frame = NSRect(x: width - button.width, y: 0, width: button.width, height: button.height)
+        zoomOutButton.frame = NSRect(x: zoomInButton.frame.minX - ToolbarButtonLook.spacing - button.width, y: 0,
+                                     width: button.width, height: button.height)
         layoutZoomLabel()
     }
 
     private func layoutZoomLabel() {
         let size = zoomLabel.fittingSize
         zoomLabel.frame = zoomLabel.frame(forAlignmentRect: NSRect(
-            x: 6, y: ((22 - size.height) / 2).rounded(),
+            x: 6, y: ((Self.zoomButtonSize.height - size.height) / 2).rounded(),
             width: zoomLabel.alignmentRect(forFrame: NSRect(origin: .zero, size: size)).width,
             height: size.height))
     }
 
     // MARK: Zoom
-
-    @objc private func zoomOut() { changeZoom(steps: 1) }
-    @objc private func zoomIn() { changeZoom(steps: -1) }
 
     /// Positive steps show more seconds.
     func changeZoom(steps: Int) {
