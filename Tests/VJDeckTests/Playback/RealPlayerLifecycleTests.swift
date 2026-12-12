@@ -125,7 +125,7 @@ final class RealPlayerLifecycleTests: XCTestCase {
     }
 
     @MainActor
-    func testTurningLoopingOnAfterDecodingEndedRestartsPlayback() async throws {
+    func testTurningLoopingOnAfterDecodingEndedResumesPlayback() async throws {
         let player = FFmpegInProcessPlayer(loadID: 39, settingsSnapshot: settings)
         defer { player.cleanup() }
         player.isLooping = false
@@ -146,7 +146,59 @@ final class RealPlayerLifecycleTests: XCTestCase {
         guard case .playing = player.state else { return XCTFail("Expected playing after looping turned on") }
         XCTAssertTrue(player.isDecodeThreadActiveForTesting)
         XCTAssertGreaterThan(player.workerThreadStartCountForTesting, starts)
-        XCTAssertEqual(player.playbackTimeForTesting(), 0, accuracy: 0.05)
+        try await waitForPlayback(player) { player.completedLoopCountForTesting >= 1 }
+        XCTAssertGreaterThanOrEqual(player.completedLoopCountForTesting, 1)
+    }
+
+    /// Plays with the main thread busy (as while the Web Browser starts Chromium)
+    /// until the decoder ends at the out point, so the display link's stop stays queued.
+    @MainActor
+    private func playToTheEndWhileMainIsBusy(_ player: FFmpegInProcessPlayer) {
+        let deadline = Date().addingTimeInterval(4)
+        while player.isDecodeThreadActiveForTesting && Date() < deadline {
+            player.presentFrameForTesting()
+            usleep(5_000)
+        }
+        player.presentFrameForTesting()
+    }
+
+    @MainActor
+    func testPauseHandledBeforeAQueuedOutPointStopHoldsItsPosition() async throws {
+        let player = FFmpegInProcessPlayer(loadID: 41, settingsSnapshot: settings)
+        defer { player.cleanup() }
+        player.isLooping = false
+        try await player.loadVideo(url: fixture("core-red-silent.mp4"))
+        let duration = CMTimeGetSeconds(player.duration)
+        player.setPlaybackRange(PlaybackRange(start: 0, end: 1.0 / 3))
+        player.play()
+        playToTheEndWhileMainIsBusy(player)
+        XCTAssertFalse(player.isDecodeThreadActiveForTesting, "Expected the decoder to end at the out point")
+
+        player.pause()
+        try await Task.sleep(for: .milliseconds(100))
+
+        guard case .paused = player.state else { return XCTFail("A queued stop must not undo the pause") }
+        XCTAssertEqual(player.playbackTimeForTesting(), duration / 3, accuracy: 0.05)
+    }
+
+    @MainActor
+    func testOutPointClearedBeforeAQueuedStopKeepsDecoding() async throws {
+        let player = FFmpegInProcessPlayer(loadID: 42, settingsSnapshot: settings)
+        defer { player.cleanup() }
+        player.isLooping = false
+        try await player.loadVideo(url: fixture("core-red-silent.mp4"))
+        let duration = CMTimeGetSeconds(player.duration)
+        player.setPlaybackRange(PlaybackRange(start: 0, end: 1.0 / 3))
+        player.play()
+        playToTheEndWhileMainIsBusy(player)
+        XCTAssertFalse(player.isDecodeThreadActiveForTesting, "Expected the decoder to end at the out point")
+
+        player.setPlaybackRange(nil)
+        try await Task.sleep(for: .milliseconds(100))
+
+        guard case .playing = player.state else { return XCTFail("Expected playing past the cleared out point") }
+        XCTAssertTrue(player.isDecodeThreadActiveForTesting)
+        XCTAssertGreaterThanOrEqual(player.playbackTimeForTesting(), duration / 3 - 0.05)
     }
 
     @MainActor

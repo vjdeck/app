@@ -41,9 +41,9 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             syncAudioLoop()
             if turnedOn {
                 if Thread.isMainThread {
-                    restartIfDecodingEnded()
+                    resumeDecodingIfEnded()
                 } else {
-                    DispatchQueue.main.async { [weak self] in self?.restartIfDecodingEnded() }
+                    DispatchQueue.main.async { [weak self] in self?.resumeDecodingIfEnded() }
                 }
             }
         }
@@ -51,11 +51,13 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
 
     /// Without looping the decoder ends once playback reaches the end, and the
     /// display link queues a stop. When the main thread was busy until after
-    /// that, looping turned on before the stop runs finds no decoder; nothing
-    /// else would restart it, so the video would freeze. Main thread.
-    private func restartIfDecodingEnded() {
+    /// that, a loop, out point move or seek handled before the stop keeps the
+    /// deck playing with no decoder; nothing else would restart it, so the video
+    /// would freeze. Resumes from the current position (the in point once past
+    /// an out point; at the file's end, looping takes it back). Main thread.
+    private func resumeDecodingIfEnded() {
         guard state == .playing, !isReversing, !isTearingDown, !isDecodeThreadActive else { return }
-        stop()
+        pause()
         play()
     }
 
@@ -2989,9 +2991,13 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     /// these can be queued behind other main-thread work. Each checks again: a hot
     /// cue, seek, loop or stop handled in between must not be undone.
     private func stopIfPastOutPoint() {
-        guard state != .stopped, !isLooping,
-              let end = playbackBounds.end, currentPlaybackTime() >= end else { return }
-        stop()
+        // A pause handled in between holds its position.
+        guard state == .playing else { return }
+        if !isLooping, let end = playbackBounds.end, currentPlaybackTime() >= end {
+            stop()
+        } else {
+            resumeDecodingIfEnded()
+        }
     }
 
     private func currentPlaybackTime() -> Double {
