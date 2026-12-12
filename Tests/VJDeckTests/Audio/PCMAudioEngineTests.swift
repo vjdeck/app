@@ -102,6 +102,12 @@ final class PCMAudioEngineTests: XCTestCase {
             let position = start - Double(i) * 1.3
             XCTAssertEqual(sample, position < 0 ? 0 : 0.5, accuracy: 0.000002, "position \(position)")
         }
+        // Back to 1x from before the start stays silent until it gets there.
+        player.setRate(1)
+        let resumed = player.offlinePositionSamples
+        for (i, sample) in player.renderOffline(frameCount: 128).enumerated() where resumed + Double(i) < 0 {
+            XCTAssertEqual(sample, 0, "position \(resumed + Double(i))")
+        }
     }
 
     private func engine(sampleCount: Int = 1_000_000, looping: Bool = false) -> PCMAudioEngine {

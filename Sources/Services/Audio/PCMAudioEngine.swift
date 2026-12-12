@@ -1023,7 +1023,7 @@ final class PCMAudioEngine {
                 var position = start
                 for i in 0..<count {
                     let idx = Int(position)
-                    out[i] = idx >= 0 && idx < available ? src[idx] : 0
+                    out[i] = position >= 0 && idx < available ? src[idx] : 0
                     position += 1
                 }
             }
