@@ -5,19 +5,19 @@ final class WaveformExtractor {
 
     func extract(from url: URL, targetSampleCount: Int = 500) async -> WaveformData? {
         // Reuse shared PCM extraction (cached if sync already extracted)
-        guard let allSamples = await AudioUtils.extractPCM(from: url) else {
+        guard let audio = await AudioUtils.analysisAudio(from: url) else {
             print("[Waveform] Failed to extract PCM")
             return nil
         }
         guard !Task.isCancelled else { return nil }
-        print("[Waveform] PCM samples: \(allSamples.count)")
+        print("[Waveform] PCM samples: \(audio.count)")
 
-        // Compute duration from sample count — FFmpegDecoder forces 44.1kHz mono,
+        // Compute duration from sample count — FFmpegDecoder forces 44.1kHz,
         // so this is exact. Avoids AVURLAsset on synthetic in-memory audio handles.
-        let duration = Double(allSamples.count) / 44100.0
-        guard var waveform = generateWaveform(from: allSamples, duration: duration,
+        let duration = Double(audio.count) / 44100.0
+        guard var waveform = generateWaveform(from: audio, duration: duration,
                                               targetSampleCount: targetSampleCount) else { return nil }
-        waveform.detail = generateDetail(from: allSamples, duration: duration)
+        waveform.detail = generateDetail(from: audio, duration: duration)
         guard !Task.isCancelled else { return nil }
         return waveform
     }
@@ -27,8 +27,12 @@ final class WaveformExtractor {
     /// 4 kHz. The bands are split with second-order filters a block at a time, so the
     /// filtered audio never has to be held for the whole track.
     func generateDetail(from allSamples: [Float], duration: Double) -> WaveformDetail? {
+        generateDetail(from: AnalysisAudio(mono: allSamples), duration: duration)
+    }
+
+    func generateDetail(from audio: AnalysisAudio, duration: Double) -> WaveformDetail? {
         let hop = WaveformDetail.baseHop
-        let count = allSamples.count
+        let count = audio.count
         guard count > 0 else { return nil }
         let binCount = (count + hop - 1) / hop
         var peaks = [Float](repeating: 0, count: binCount)
@@ -46,12 +50,16 @@ final class WaveformExtractor {
 
         let binsPerBlock = 512
         var cancelled = false
-        allSamples.withUnsafeBufferPointer { samples in
+        // Each block is read into this, folded from a stereo deck's planes.
+        var blockSamples = [Float](repeating: 0, count: min(binsPerBlock * hop, count))
+        blockSamples.withUnsafeMutableBufferPointer { scratch in
             var bin = 0
             while bin < binCount {
                 if Task.isCancelled { cancelled = true; return }
                 let start = bin * hop
-                let block = UnsafeBufferPointer(rebasing: samples[start..<min(start + binsPerBlock * hop, count)])
+                let end = min(start + binsPerBlock * hop, count)
+                audio.copy(start..<end, into: scratch.baseAddress!)
+                let block = UnsafeBufferPointer(rebasing: scratch[0..<(end - start)])
                 let lowBlock = lowPass.apply(input: block)
                 let midBlock = bandPass.apply(input: block)
                 let highBlock = highPass.apply(input: block)
@@ -96,13 +104,18 @@ final class WaveformExtractor {
 
     /// Generate waveform from pre-extracted PCM samples
     func generateWaveform(from allSamples: [Float], duration: Double, targetSampleCount: Int = 500) -> WaveformData? {
-        guard !allSamples.isEmpty else { return nil }
+        generateWaveform(from: AnalysisAudio(mono: allSamples), duration: duration, targetSampleCount: targetSampleCount)
+    }
+
+    func generateWaveform(from audio: AnalysisAudio, duration: Double, targetSampleCount: Int = 500) -> WaveformData? {
+        let sampleCount = audio.count
+        guard sampleCount > 0 else { return nil }
 
         // Downsample to target count. Bin edges fall at fractional positions
         // so the bins span every sample: the waveform lays them out evenly
         // over `duration`, and whole-sample bins would leave up to a bin's
         // worth of samples off the end, drawing the end of a track late.
-        guard allSamples.count >= targetSampleCount, targetSampleCount > 0 else { return nil }
+        guard sampleCount >= targetSampleCount, targetSampleCount > 0 else { return nil }
 
         var downsampledAmplitudes = [Float](repeating: 0, count: targetSampleCount)
         var frequencyBands = [FrequencyBand](repeating: FrequencyBand(low: 0, mid: 0, high: 0), count: targetSampleCount)
@@ -127,31 +140,31 @@ final class WaveformExtractor {
         var realp = [Float](repeating: 0, count: halfN)
         var imagp = [Float](repeating: 0, count: halfN)
         var magnitudes = [Float](repeating: 0, count: halfN)
+        // Each bin is read into this, folded from a stereo deck's planes.
+        var binSamples = [Float](repeating: 0, count: (sampleCount + targetSampleCount - 1) / targetSampleCount)
 
         for i in 0..<targetSampleCount {
-            let start = i * allSamples.count / targetSampleCount
-            let end = (i + 1) * allSamples.count / targetSampleCount
+            let start = i * sampleCount / targetSampleCount
+            let end = (i + 1) * sampleCount / targetSampleCount
             let binCount = end - start
 
             // Peak detection via vDSP
             var maxVal: Float = 0
-            allSamples.withUnsafeBufferPointer { buf in
-                vDSP_maxmgv(buf.baseAddress! + start, 1, &maxVal, vDSP_Length(binCount))
+            binSamples.withUnsafeMutableBufferPointer { buf in
+                audio.copy(start..<end, into: buf.baseAddress!)
+                vDSP_maxmgv(buf.baseAddress!, 1, &maxVal, vDSP_Length(binCount))
             }
             downsampledAmplitudes[i] = min(maxVal, 1.0)
 
             // FFT for frequency bands
             let fftCenter = (start + end) / 2
             let fftStart = max(0, fftCenter - halfN)
-            let fftEnd = min(allSamples.count, fftStart + fftSize)
-            let available = fftEnd - fftStart
+            let fftEnd = min(sampleCount, fftStart + fftSize)
 
             // Zero-fill then copy samples
             vDSP_vclr(&floatSamples, 1, vDSP_Length(fftSize))
-            _ = allSamples.withUnsafeBufferPointer { buf in
-                floatSamples.withUnsafeMutableBufferPointer { dst in
-                    memcpy(dst.baseAddress!, buf.baseAddress! + fftStart, available * MemoryLayout<Float>.size)
-                }
+            floatSamples.withUnsafeMutableBufferPointer { dst in
+                audio.copy(fftStart..<fftEnd, into: dst.baseAddress!)
             }
 
             // Apply window

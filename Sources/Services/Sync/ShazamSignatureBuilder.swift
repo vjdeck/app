@@ -82,7 +82,11 @@ enum ShazamSignatureBuilder {
     private static let chunkFrames = 65_536
 
     static func makeSignature(from samples: [Float]) throws -> SHSignature {
-        guard !samples.isEmpty,
+        try makeSignature(from: AnalysisAudio(mono: samples))
+    }
+
+    static func makeSignature(from audio: AnalysisAudio) throws -> SHSignature {
+        guard audio.count > 0,
               let format = AVAudioFormat(
                 standardFormatWithSampleRate: sampleRate,
                 channels: 1
@@ -93,9 +97,9 @@ enum ShazamSignatureBuilder {
         let generator = SHSignatureGenerator()
         var offset = 0
 
-        while offset < samples.count {
+        while offset < audio.count {
             try Task.checkCancellation()
-            let frameCount = min(chunkFrames, samples.count - offset)
+            let frameCount = min(chunkFrames, audio.count - offset)
             guard let buffer = AVAudioPCMBuffer(
                 pcmFormat: format,
                 frameCapacity: AVAudioFrameCount(frameCount)
@@ -104,12 +108,7 @@ enum ShazamSignatureBuilder {
             }
 
             buffer.frameLength = AVAudioFrameCount(frameCount)
-            samples.withUnsafeBufferPointer { source in
-                destination.update(
-                    from: source.baseAddress!.advanced(by: offset),
-                    count: frameCount
-                )
-            }
+            audio.copy(offset..<(offset + frameCount), into: destination)
 
             let audioTime = AVAudioTime(
                 sampleTime: AVAudioFramePosition(offset),

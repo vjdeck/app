@@ -3,7 +3,6 @@ import CoreMedia
 import CoreVideo
 import CoreGraphics
 import AVFoundation
-import Accelerate
 import AppKit
 
 /// In-process video player using libavcodec directly.
@@ -72,7 +71,7 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
     private var sourceURL: URL?
     private var audioURL: URL?
     #if VJDECK_TESTING
-    var makeOfflineAudioEngineForTesting: (([Float]) -> PCMAudioEngine)?
+    var makeOfflineAudioEngineForTesting: ((DeckPCM) -> PCMAudioEngine)?
     var audioReadyGateForTesting: ((URL) async -> Void)?
     private var completedLoopsForTesting = 0
     var completedLoopCountForTesting: Int { stateLock.withLock { completedLoopsForTesting } }
@@ -342,7 +341,10 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
         // assign self.audioURL *before* the cancellation check so cleanup() on a
         // subsequent load (or deinit) can reliably evict the cache entry even if
         // the rest of loadVideo throws out via cancellation.
-        let audioURL = try? await FFmpegDecoder.extractAudio(from: url)
+        let estimatedDuration = libavLock.withLock {
+            formatCtx.flatMap { Self.formatDurationSeconds($0.pointee.duration) }
+        }
+        let audioURL = try? await FFmpegDecoder.extractAudio(from: url, estimatedDuration: estimatedDuration)
         self.audioURL = audioURL
         try Task.checkCancellation()
         var audioDurationSec: Double?
@@ -350,13 +352,12 @@ final class FFmpegInProcessPlayer: @unchecked Sendable {
             try Task.checkCancellation()
             delegate?.playerDidExtractAudio(audioURL, loadID: loadID)
 
-            let pcmOpt = await AudioUtils.extractPCM(from: audioURL)
+            let pcmOpt = AudioUtils.playbackPCM(for: audioURL)
             try Task.checkCancellation()
             if let pcm = pcmOpt {
                 audioDurationSec = Self.validDurationSeconds(Double(pcm.count) / 44100.0)
                 print("[Audio] PCM: \(pcm.count) samples (\(String(format: "%.1f", Double(pcm.count) / 44100))s)")
-                var absMax: Float = 0
-                vDSP_maxmgv(pcm, 1, &absMax, vDSP_Length(pcm.count))
+                let absMax = pcm.peak
                 let peak = absMax > 1e-6 ? absMax : Float(1.0)
 
                 let engine: PCMAudioEngine

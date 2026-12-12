@@ -44,7 +44,11 @@ struct LocalAudioSyncRefiner: Sendable {
     private let masterTempoCompensator: MasterTempoQueryCompensator
 
     init(referenceSamples: [Float]) {
-        reference = Self.downsampleAverage(referenceSamples)
+        self.init(reference: AnalysisAudio(mono: referenceSamples))
+    }
+
+    init(reference audio: AnalysisAudio) {
+        reference = Self.downsampleAverage(audio)
         masterTempoCompensator = MasterTempoQueryCompensator(
             sampleRate: ShazamSignatureBuilder.sampleRate
         )
@@ -106,7 +110,7 @@ struct LocalAudioSyncRefiner: Sendable {
         expectedStartPosition: Double,
         playbackMode: AudioSyncPlaybackMode
     ) -> LocalAudioSyncMatch? {
-        let downsampledQuery = Self.downsampleAverage(querySamples)
+        let downsampledQuery = Self.downsampleAverage(AnalysisAudio(mono: querySamples))
         guard let normalizedQuery = Self.normalized(downsampledQuery),
               normalizedQuery.count >= 32 else {
             return nil
@@ -198,22 +202,36 @@ struct LocalAudioSyncRefiner: Sendable {
         return result
     }
 
-    private static func downsampleAverage(_ samples: [Float]) -> [Float] {
-        let outputCount = samples.count / downsampleFactor
+    private static func downsampleAverage(_ audio: AnalysisAudio) -> [Float] {
+        let outputCount = audio.count / downsampleFactor
         guard outputCount > 0 else { return [] }
         var result = [Float](repeating: 0, count: outputCount)
-        var kernel = [Float](
+        let kernel = [Float](
             repeating: 1 / Float(downsampleFactor),
             count: downsampleFactor
         )
-        vDSP_desamp(
-            samples,
-            vDSP_Stride(downsampleFactor),
-            &kernel,
-            &result,
-            vDSP_Length(outputCount),
-            vDSP_Length(downsampleFactor)
-        )
+        // A chunk at a time, read into this from a stereo deck's planes.
+        let outputsPerChunk = 65_536
+        var chunk = [Float](repeating: 0, count: min(outputCount, outputsPerChunk) * downsampleFactor)
+        var done = 0
+        chunk.withUnsafeMutableBufferPointer { input in
+            result.withUnsafeMutableBufferPointer { output in
+                while done < outputCount {
+                    let outputs = min(outputsPerChunk, outputCount - done)
+                    let start = done * downsampleFactor
+                    audio.copy(start..<(start + outputs * downsampleFactor), into: input.baseAddress!)
+                    vDSP_desamp(
+                        input.baseAddress!,
+                        vDSP_Stride(downsampleFactor),
+                        kernel,
+                        output.baseAddress! + done,
+                        vDSP_Length(outputs),
+                        vDSP_Length(downsampleFactor)
+                    )
+                    done += outputs
+                }
+            }
+        }
         return result
     }
 }
@@ -249,14 +267,18 @@ struct TempoInvariantAudioMatcher: Sendable {
     private let reference: FeatureTrack
 
     init(referenceSamples: [Float]) {
-        reference = Self.featureTrack(referenceSamples)
+        self.init(reference: AnalysisAudio(mono: referenceSamples))
+    }
+
+    init(reference audio: AnalysisAudio) {
+        reference = Self.featureTrack(audio)
     }
 
     func hypotheses(
         querySamples: [Float],
         maxCount: Int = 8
     ) -> [TempoInvariantAudioMatch] {
-        let completeQuery = Self.featureTrack(querySamples)
+        let completeQuery = Self.featureTrack(AnalysisAudio(mono: querySamples))
         let edgeTrim = Int((Self.queryEdgeTrimSeconds * Self.featureRate).rounded())
         guard completeQuery.count > edgeTrim * 2 + 40, maxCount > 0 else { return [] }
         let queryRange = edgeTrim..<(completeQuery.count - edgeTrim)
@@ -348,30 +370,34 @@ struct TempoInvariantAudioMatcher: Sendable {
         return hypotheses
     }
 
-    private static func featureTrack(_ samples: [Float]) -> FeatureTrack {
-        let count = samples.count / blockFrames
+    private static func featureTrack(_ audio: AnalysisAudio) -> FeatureTrack {
+        let count = audio.count / blockFrames
         guard count > 0 else { return FeatureTrack(energy: [], detail: []) }
         var energy = [Float](repeating: 0, count: count)
         var detail = [Float](repeating: 0, count: count)
-        for blockIndex in 0..<count {
-            let start = blockIndex * blockFrames
-            let end = start + blockFrames
-            var squareSum: Float = 0
-            var differenceSquareSum: Float = 0
-            var previous = samples[start]
-            for index in start..<end {
-                let sample = samples[index]
-                squareSum += sample * sample
-                if index > start {
-                    let difference = sample - previous
-                    differenceSquareSum += difference * difference
+        // Each block is read into this, folded from a stereo deck's planes.
+        var block = [Float](repeating: 0, count: blockFrames)
+        block.withUnsafeMutableBufferPointer { samples in
+            for blockIndex in 0..<count {
+                let start = blockIndex * blockFrames
+                audio.copy(start..<(start + blockFrames), into: samples.baseAddress!)
+                var squareSum: Float = 0
+                var differenceSquareSum: Float = 0
+                var previous = samples[0]
+                for index in 0..<blockFrames {
+                    let sample = samples[index]
+                    squareSum += sample * sample
+                    if index > 0 {
+                        let difference = sample - previous
+                        differenceSquareSum += difference * difference
+                    }
+                    previous = sample
                 }
-                previous = sample
+                let rms = sqrt(squareSum / Float(blockFrames))
+                let detailRMS = sqrt(differenceSquareSum / Float(blockFrames - 1))
+                energy[blockIndex] = log1p(rms * 20)
+                detail[blockIndex] = log1p(detailRMS * 20)
             }
-            let rms = sqrt(squareSum / Float(blockFrames))
-            let detailRMS = sqrt(differenceSquareSum / Float(blockFrames - 1))
-            energy[blockIndex] = log1p(rms * 20)
-            detail[blockIndex] = log1p(detailRMS * 20)
         }
         return FeatureTrack(energy: energy, detail: detail)
     }

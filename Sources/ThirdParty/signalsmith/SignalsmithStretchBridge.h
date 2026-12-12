@@ -38,6 +38,13 @@ void SignalsmithStretchOutputSeekMono(SignalsmithStretchRef ctx,
 void SignalsmithStretchPrimeMono(SignalsmithStretchRef ctx, const float *input,
                                  int historyLength, int preRollLength);
 
+/// Stereo variants share one phase-coherent two-channel context.
+void SignalsmithStretchProcessStereo(SignalsmithStretchRef ctx,
+                                    const float *left, const float *right, int inputSamples,
+                                    float *outLeft, float *outRight, int outputSamples);
+void SignalsmithStretchPrimeStereo(SignalsmithStretchRef ctx, const float *left, const float *right,
+                                 int historyLength, int preRollLength);
+
 #ifdef __cplusplus
 }
 #endif

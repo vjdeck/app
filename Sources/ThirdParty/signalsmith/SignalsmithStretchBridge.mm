@@ -5,7 +5,7 @@
 
 struct SignalsmithStretchContext {
     signalsmith::stretch::SignalsmithStretch<float> stretch;
-    /// Output `SignalsmithStretchPrimeMono` renders and drops.
+    /// Output priming renders and drops.
     std::vector<float> primeOutput;
 };
 
@@ -63,5 +63,25 @@ void SignalsmithStretchPrimeMono(SignalsmithStretchRef ctx, const float *input,
     stretch.seek(historyChans, historyLength, double(preRollLength) / outputLatency);
     const float *preRollChans[1] = { input + historyLength };
     float *outputChans[1] = { ctx->primeOutput.data() };
+    stretch.process(preRollChans, preRollLength, outputChans, outputLatency);
+}
+
+void SignalsmithStretchProcessStereo(SignalsmithStretchRef ctx,
+                                    const float *left, const float *right, int inputSamples,
+                                    float *outLeft, float *outRight, int outputSamples) {
+    const float *inputChans[2] = { left, right };
+    float *outputChans[2] = { outLeft, outRight };
+    ctx->stretch.process(inputChans, inputSamples, outputChans, outputSamples);
+}
+
+void SignalsmithStretchPrimeStereo(SignalsmithStretchRef ctx, const float *left, const float *right,
+                                 int historyLength, int preRollLength) {
+    auto &stretch = ctx->stretch;
+    const int outputLatency = stretch.outputLatency();
+    stretch.reset();
+    const float *historyChans[2] = { left, right };
+    stretch.seek(historyChans, historyLength, double(preRollLength) / outputLatency);
+    const float *preRollChans[2] = { left + historyLength, right + historyLength };
+    float *outputChans[2] = { ctx->primeOutput.data(), ctx->primeOutput.data() + outputLatency };
     stretch.process(preRollChans, preRollLength, outputChans, outputLatency);
 }

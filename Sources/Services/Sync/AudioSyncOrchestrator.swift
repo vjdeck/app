@@ -147,7 +147,7 @@ final class AudioSyncOrchestrator: AudioSyncOrchestrating, @unchecked Sendable {
         }
 
         Self.logger.notice("Preparing Auto Sync reference: \(url.lastPathComponent)")
-        guard let samples = await AudioUtils.extractPCM(from: url) else {
+        guard let samples = await AudioUtils.analysisAudio(from: url) else {
             if !Task.isCancelled && isCurrentPreparation(generation) {
                 Self.logger.error("Failed to extract reference audio")
             }
@@ -166,9 +166,9 @@ final class AudioSyncOrchestrator: AudioSyncOrchestrating, @unchecked Sendable {
             let preparationTask = Task.detached(priority: .userInitiated) {
                 let signature = try ShazamSignatureBuilder.makeSignature(from: samples)
                 try Task.checkCancellation()
-                let refiner = LocalAudioSyncRefiner(referenceSamples: samples)
+                let refiner = LocalAudioSyncRefiner(reference: samples)
                 try Task.checkCancellation()
-                let tempoMatcher = TempoInvariantAudioMatcher(referenceSamples: samples)
+                let tempoMatcher = TempoInvariantAudioMatcher(reference: samples)
                 return (signature, refiner, tempoMatcher)
             }
             (signature, localRefiner, tempoMatcher) = try await withTaskCancellationHandler {

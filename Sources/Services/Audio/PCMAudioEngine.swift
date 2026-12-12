@@ -3,6 +3,8 @@ import Accelerate
 import CoreAudio
 import os
 
+private typealias StereoOutput = (left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>)
+
 /// Unified audio engine that plays PCM samples directly via AVAudioSourceNode.
 /// Supports forward/reverse playback, variable rate, volume with normalize gain, and scratch.
 /// Jumps, starts, stops, and volume moves fade instead of stepping the
@@ -57,7 +59,7 @@ final class PCMAudioEngine {
     // Replaces AVAudioUnitTimePitch which added ~90ms baseline chain latency.
     private var stretchCtx: SignalsmithStretchRef?
     private static let stretchBufferMax = 32768
-    private var stretchInputBuffer = [Float](repeating: 0, count: PCMAudioEngine.stretchBufferMax)
+    private let stretchInputBuffer: StereoOutput
     // Cached sizes (in samples) so the render callback needs no bridge call
     // to work out how much input a prime takes.
     private var stretchInputLatencySamples: Int = 0
@@ -77,12 +79,21 @@ final class PCMAudioEngine {
     private var _stretchInputRemainder: Double = 0
 
     // Audio data (swapped under lock)
-    private var samples: [Float] = []
+    private var samples = DeckPCM(mono: [])
     private var sampleCount: Int = 0
     private let sampleRate: Double = 44100
 
     // Original peak for normalize toggle
     private(set) var originalPeak: Float = 1.0
+    /// Before decks played in stereo, the main mixer spread every deck's mono
+    /// over both channels at equal power, -3 dB each. A mono source keeps that
+    /// level, and normalizing keeps its -3 dBFS peak, so decks stay as loud
+    /// as they were.
+    private static let monoSpreadLevel = Float(0.5).squareRoot()
+    /// The level a normalized deck's peak plays at. Under stateLock.
+    private var normalizedPeakLevel: Float = 1
+    /// The gain an unnormalized deck plays at. Under stateLock.
+    private var unnormalizedLevel: Float = 1
     /// Written on the lifecycle queue after each start and read by the
     /// playback clock, so it changes only under stateLock.
     private var outputLatency: Double = 0
@@ -92,7 +103,7 @@ final class PCMAudioEngine {
     private var _position: Double = 0
     private var _rate: Double = 1.0
     private var _volume: Float = 1.0
-    private var _gain: Float = 1.0      // 1 / originalPeak when normalized, 1.0 when not
+    private var _gain: Float = 1.0      // normalizedPeakLevel / originalPeak when normalized, unnormalizedLevel when not
     private var _isPlaying: Bool = false
     private var _isLooping: Bool = false
     /// Samples at or after this index render as silence (a playback range's out point).
@@ -217,6 +228,9 @@ final class PCMAudioEngine {
         self.makeOutput = makeOutput
         self.deviceDirectory = deviceDirectory
         self.restartRetryDelay = restartRetryDelay
+        let input = UnsafeMutablePointer<Float>.allocate(capacity: 2 * Self.stretchBufferMax)
+        input.initialize(repeating: 0, count: 2 * Self.stretchBufferMax)
+        stretchInputBuffer = (input, input + Self.stretchBufferMax)
         stateLock.initialize(to: os_unfair_lock())
         let length = Self.crossfadeFrames
         crossfadeCurve = .allocate(capacity: length)
@@ -240,6 +254,7 @@ final class PCMAudioEngine {
         if let ctx = stretchCtx {
             SignalsmithStretchDestroy(ctx)
         }
+        stretchInputBuffer.left.deallocate()
         stateLock.deinitialize(count: 1)
         stateLock.deallocate()
         crossfadeCurve.deallocate()
@@ -252,15 +267,16 @@ final class PCMAudioEngine {
     /// `outputDevice` through Core Audio. This waits on the lifecycle queue,
     /// so later switches and restarts queue behind it and the output latency
     /// is known on return: call it off the main thread.
-    func load(samples: [Float], originalPeak: Float, normalizeAudio: Bool, outputDevice: AudioDeviceSelection) {
-        replaceSamples(samples, originalPeak: originalPeak, normalizeAudio: normalizeAudio)
+    func load(samples: DeckPCM, originalPeak: Float, normalizeAudio: Bool, outputDevice: AudioDeviceSelection) {
+        replaceSamples(samples, originalPeak: originalPeak, normalizeAudio: normalizeAudio, keepsMonoMixLevel: true)
         lifecycleQueue.sync {
             if output == nil { setUpOutput(outputDevice: outputDevice) }
         }
     }
 
-    private func replaceSamples(_ samples: [Float], originalPeak: Float, normalizeAudio: Bool) {
-        var oldSamples: [Float]?
+    private func replaceSamples(_ samples: DeckPCM, originalPeak: Float, normalizeAudio: Bool,
+                                keepsMonoMixLevel: Bool) {
+        var oldSamples: DeckPCM?
 
         os_unfair_lock_lock(stateLock)
         oldSamples = self.samples
@@ -270,7 +286,9 @@ final class PCMAudioEngine {
         _position = 0
         _positionGeneration &+= 1
         _stretchInputRemainder = 0
-        _gain = normalizeAudio && originalPeak > 0 ? 1.0 / originalPeak : 1.0
+        normalizedPeakLevel = keepsMonoMixLevel ? Self.monoSpreadLevel : 1
+        unnormalizedLevel = keepsMonoMixLevel && samples.isMono ? Self.monoSpreadLevel : 1
+        _gain = gainLocked(normalized: normalizeAudio)
         _pendingStretchReset = true
         _latencyDisplay = false
         _samplesGeneration &+= 1
@@ -286,7 +304,7 @@ final class PCMAudioEngine {
         // Create Signalsmith Stretch for master tempo processing.
         // `cheaper=true` → ~10-15ms internal latency; only engaged when master tempo ON.
         if stretchCtx == nil {
-            stretchCtx = SignalsmithStretchCreate(1, sampleRate, true)
+            stretchCtx = SignalsmithStretchCreate(2, sampleRate, true)
         }
         if let ctx = stretchCtx {
             stretchInputLatencySamples = Int(SignalsmithStretchInputLatency(ctx))
@@ -297,7 +315,7 @@ final class PCMAudioEngine {
 
         let generation = lifecycleLock.withLock { outputGeneration }
         let output = makeOutput(PCMAudioOutputRequest(
-            format: AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!,
+            format: AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2)!,
             render: { [weak self] isSilence, _, frameCount, outputData in
                 guard let self else {
                     let abl = UnsafeMutableAudioBufferListPointer(outputData)
@@ -545,18 +563,15 @@ final class PCMAudioEngine {
     /// the allocation cost — which was contributing to HALC IO overruns.
     private func warmUpStretch(_ ctx: SignalsmithStretchRef) {
         let n = 1024
-        var dummyOut = [Float](repeating: 0, count: n)
-        stretchInputBuffer.withUnsafeBufferPointer { inBuf in
-            dummyOut.withUnsafeMutableBufferPointer { outBuf in
-                SignalsmithStretchProcessMono(ctx,
-                                              inBuf.baseAddress, Int32(n),
-                                              outBuf.baseAddress, Int32(n))
-            }
-            // A prime sizes Signalsmith's buffers for a whole block of
-            // history, so the render thread's first prime allocates nothing.
-            SignalsmithStretchPrimeMono(ctx, inBuf.baseAddress, Int32(stretchSeekLengthSamples),
-                                        Int32(stretchOutputLatencySamples))
+        var dummyOut = [Float](repeating: 0, count: 2 * n)
+        let input = stretchInputBuffer
+        dummyOut.withUnsafeMutableBufferPointer { out in
+            SignalsmithStretchProcessStereo(ctx, input.left, input.right, Int32(n),
+                                            out.baseAddress, out.baseAddress! + n, Int32(n))
         }
+        // Size the history buffers before the first render.
+        SignalsmithStretchPrimeStereo(ctx, input.left, input.right, Int32(stretchSeekLengthSamples),
+                                      Int32(stretchOutputLatencySamples))
         SignalsmithStretchReset(ctx)
     }
 
@@ -629,8 +644,11 @@ final class PCMAudioEngine {
     private func render(isSilence: UnsafeMutablePointer<ObjCBool>, frameCount: AVAudioFrameCount, outputData: UnsafeMutablePointer<AudioBufferList>) -> OSStatus {
         let frames = Int(frameCount)
         let abl = UnsafeMutableAudioBufferListPointer(outputData)
-        guard frames > 0, let outBuf = abl.first, let outData = outBuf.mData else { return noErr }
-        let out = outData.assumingMemoryBound(to: Float.self)
+        guard frames > 0 else { return noErr }
+        guard abl.count == 2, let left = abl[0].mData, let right = abl[1].mData else {
+            return kAudio_ParamError
+        }
+        let out: StereoOutput = (left.assumingMemoryBound(to: Float.self), right.assumingMemoryBound(to: Float.self))
         let renderTime = CACurrentMediaTime()
 
         // Read state under lock
@@ -646,7 +664,8 @@ final class PCMAudioEngine {
             lastVoice = nil
             outputFader.reset()
             isSilence.pointee = true
-            memset(outData, 0, frames * MemoryLayout<Float>.size)
+            memset(left, 0, frames * MemoryLayout<Float>.size)
+            memset(right, 0, frames * MemoryLayout<Float>.size)
             return noErr
         }
         // Re-anchor the freeze timer to the first render after play/seek/endScratch.
@@ -685,10 +704,12 @@ final class PCMAudioEngine {
         os_unfair_lock_unlock(stateLock)
 
         if samplesGeneration != voiceSamplesGeneration {
-            // The samples an earlier voice read are gone.
+            // The samples an earlier voice read are gone. The new ones fade
+            // in from silence, so their level applies at once.
             voiceSamplesGeneration = samplesGeneration
             lastVoice = nil
             outputFader.reset()
+            lastGain = gain
         }
 
         // Pick what plays in this callback.
@@ -735,7 +756,7 @@ final class PCMAudioEngine {
                 if last.path == .stretch {
                     // Raw samples would not line up with Signalsmith's output:
                     // let Signalsmith play the old voice on as it fades.
-                    localSamples.withUnsafeBufferPointer { src in
+                    localSamples.withPlanes { src in
                         outputFader.fadeOutRendered(curve: crossfadeCurve) { tail, length in
                             renderStretchTail(into: tail, frames: length, rate: last.slope, samples: src,
                                               available: localCount, fullCount: fullCount, loop: stretchLoop)
@@ -759,12 +780,13 @@ final class PCMAudioEngine {
 
         guard let path else {
             lastVoice = nil
-            memset(outData, 0, frames * MemoryLayout<Float>.size)
+            memset(left, 0, frames * MemoryLayout<Float>.size)
+            memset(right, 0, frames * MemoryLayout<Float>.size)
             if outputFader.isIdle {
                 isSilence.pointee = true
                 lastGain = gain
             } else {
-                localSamples.withUnsafeBufferPointer { src in
+                localSamples.withPlanes { src in
                     outputFader.apply(to: out, range: 0..<frames, samples: src, curve: crossfadeCurve)
                 }
                 applyGain(to: out, frames: frames, gain: gain)
@@ -778,7 +800,7 @@ final class PCMAudioEngine {
         // Where `displayTime` carries on from; a jump to the loop's start
         // made before anything played moves it there.
         var renderStartPosition = pos
-        localSamples.withUnsafeBufferPointer { src in
+        localSamples.withPlanes { src in
             switch path {
             case .scratch:
                 // Velocity-based cubic Hermite (Catmull-Rom) interpolation.
@@ -788,10 +810,13 @@ final class PCMAudioEngine {
                     if pos >= Double(localCount) {
                         // A video-only tail has no samples to scratch. Preserve
                         // its position and output silence until audio is reached.
-                        out[i] = 0
+                        out.left[i] = 0
+                        out.right[i] = 0
                     } else {
                         let idx = Int(pos)
-                        out[i] = Self.hermite(src, idx, Float(pos - Double(idx)), lastIdx: lastIdx)
+                        let fraction = Float(pos - Double(idx))
+                        out.left[i] = Self.hermite(src.left, idx, fraction, lastIdx: lastIdx)
+                        out.right[i] = Self.hermite(src.right, idx, fraction, lastIdx: lastIdx)
                     }
                     pos = max(0, pos + slope)
                 }
@@ -814,11 +839,10 @@ final class PCMAudioEngine {
                     stretchCursor = Int(pos) + stretchInputLatencySamples - history
                     stretchLead = stretchInputLatencySamples + preRoll
                     if history + preRoll <= Self.stretchBufferMax {
-                        stretchInputBuffer.withUnsafeMutableBufferPointer { buf in
-                            fillStretchInput(buf.baseAddress!, count: history + preRoll, samples: src,
-                                             available: localCount, fullCount: fullCount, loop: stretchLoop)
-                            SignalsmithStretchPrimeMono(ctx, buf.baseAddress, Int32(history), Int32(preRoll))
-                        }
+                        let input = stretchInputBuffer
+                        fillStretchInput(input, count: history + preRoll, samples: src,
+                                         available: localCount, fullCount: fullCount, loop: stretchLoop)
+                        SignalsmithStretchPrimeStereo(ctx, input.left, input.right, Int32(history), Int32(preRoll))
                     } else {
                         SignalsmithStretchReset(ctx)
                         stretchCursor += history + preRoll
@@ -830,15 +854,11 @@ final class PCMAudioEngine {
                 let inputCount = min(wholeInput, Self.stretchBufferMax)
                 stretchInputRemainder = requestedInput - Double(wholeInput)
 
-                stretchInputBuffer.withUnsafeMutableBufferPointer { buf in
-                    fillStretchInput(buf.baseAddress!, count: inputCount, samples: src,
-                                     available: localCount, fullCount: fullCount, loop: stretchLoop)
-                    SignalsmithStretchProcessMono(ctx,
-                                                  buf.baseAddress,
-                                                  Int32(inputCount),
-                                                  out,
-                                                  Int32(frames))
-                }
+                let input = stretchInputBuffer
+                fillStretchInput(input, count: inputCount, samples: src,
+                                 available: localCount, fullCount: fullCount, loop: stretchLoop)
+                SignalsmithStretchProcessStereo(ctx, input.left, input.right, Int32(inputCount),
+                                                out.left, out.right, Int32(frames))
                 outputFader.apply(to: out, range: 0..<frames, samples: src, curve: crossfadeCurve)
 
                 // The output moves through the source as fast as the input.
@@ -891,8 +911,10 @@ final class PCMAudioEngine {
                         let framesToEnd = (wrapLoop.end - pos) / slope
                         if framesToEnd < Double(count) { count = max(1, Int(framesToEnd.rounded(.up))) }
                     }
-                    renderPlain(into: out + start, count: count, from: pos, slope: slope,
-                                samples: src, available: localCount)
+                    renderPlain(into: out.left + start, count: count, from: pos, slope: slope,
+                                samples: src.left, available: localCount)
+                    renderPlain(into: out.right + start, count: count, from: pos, slope: slope,
+                                samples: src.right, available: localCount)
                     outputFader.apply(to: out, range: start..<(start + count), samples: src, curve: crossfadeCurve)
                     pos += Double(count) * slope
                     start += count
@@ -961,7 +983,7 @@ final class PCMAudioEngine {
     /// Feeds `count` master-tempo input samples from `stretchCursor` into
     /// `input`. At the loop's end the input runs on into the start, so
     /// Signalsmith keeps its state, crossfaded so the seam has no step.
-    private func fillStretchInput(_ input: UnsafeMutablePointer<Float>, count: Int, samples src: UnsafeBufferPointer<Float>,
+    private func fillStretchInput(_ input: StereoOutput, count: Int, samples src: DeckPCM.Planes,
                                   available: Int, fullCount: Int, loop: LoopRegion?) {
         var filled = 0
         while true {
@@ -975,7 +997,8 @@ final class PCMAudioEngine {
             guard filled < count else { break }
             var chunk = count - filled
             if let loop { chunk = min(chunk, Int(loop.end) - stretchCursor) }
-            Self.copySamples(from: src, start: stretchCursor, count: chunk, available: available, into: input + filled)
+            Self.copySamples(from: src.left, start: stretchCursor, count: chunk, available: available, into: input.left + filled)
+            Self.copySamples(from: src.right, start: stretchCursor, count: chunk, available: available, into: input.right + filled)
             stretchInputFader.apply(to: input, range: filled..<(filled + chunk), samples: src, curve: crossfadeCurve)
             filled += chunk
             stretchCursor += chunk
@@ -994,19 +1017,20 @@ final class PCMAudioEngine {
 
     /// Lets Signalsmith play the master-tempo voice on for `frames` more
     /// frames into `tail`, at unity gain.
-    private func renderStretchTail(into tail: UnsafeMutablePointer<Float>, frames: Int, rate: Double,
-                                   samples src: UnsafeBufferPointer<Float>, available: Int, fullCount: Int,
+    private func renderStretchTail(into tail: StereoOutput, frames: Int, rate: Double,
+                                   samples src: DeckPCM.Planes, available: Int, fullCount: Int,
                                    loop: LoopRegion?) {
         guard let ctx = stretchCtx else {
-            memset(tail, 0, frames * MemoryLayout<Float>.size)
+            memset(tail.left, 0, frames * MemoryLayout<Float>.size)
+            memset(tail.right, 0, frames * MemoryLayout<Float>.size)
             return
         }
         let count = min(Int((Double(frames) * rate).rounded()), Self.stretchBufferMax)
-        stretchInputBuffer.withUnsafeMutableBufferPointer { buf in
-            fillStretchInput(buf.baseAddress!, count: count, samples: src,
-                             available: available, fullCount: fullCount, loop: loop)
-            SignalsmithStretchProcessMono(ctx, buf.baseAddress, Int32(count), tail, Int32(frames))
-        }
+        let input = stretchInputBuffer
+        fillStretchInput(input, count: count, samples: src,
+                         available: available, fullCount: fullCount, loop: loop)
+        SignalsmithStretchProcessStereo(ctx, input.left, input.right, Int32(count),
+                                        tail.left, tail.right, Int32(frames))
         // Signalsmith has moved on; the next master-tempo voice primes afresh.
         wasStretchPath = false
     }
@@ -1137,17 +1161,20 @@ final class PCMAudioEngine {
 
     /// Applies the volume, ramping across the callback when it changed so a
     /// fader move never steps the waveform.
-    private func applyGain(to out: UnsafeMutablePointer<Float>, frames: Int, gain: Float) {
+    private func applyGain(to out: StereoOutput, frames: Int, gain: Float) {
         if gain == lastGain {
             if gain != 1 {
                 var g = gain
-                vDSP_vsmul(out, 1, &g, out, 1, vDSP_Length(frames))
+                vDSP_vsmul(out.left, 1, &g, out.left, 1, vDSP_Length(frames))
+                vDSP_vsmul(out.right, 1, &g, out.right, 1, vDSP_Length(frames))
             }
             return
         }
         var start = lastGain
         var step = (gain - lastGain) / Float(frames)
-        vDSP_vrampmul(out, 1, &start, &step, out, 1, vDSP_Length(frames))
+        vDSP_vrampmul(out.left, 1, &start, &step, out.left, 1, vDSP_Length(frames))
+        start = lastGain
+        vDSP_vrampmul(out.right, 1, &start, &step, out.right, 1, vDSP_Length(frames))
         lastGain = gain
     }
 
@@ -1529,8 +1556,12 @@ final class PCMAudioEngine {
 
     func setNormalize(_ enabled: Bool) {
         os_unfair_lock_lock(stateLock)
-        _gain = enabled && originalPeak > 0 ? 1.0 / originalPeak : 1.0
+        _gain = gainLocked(normalized: enabled)
         os_unfair_lock_unlock(stateLock)
+    }
+
+    private func gainLocked(normalized: Bool) -> Float {
+        normalized && originalPeak > 0 ? normalizedPeakLevel / originalPeak : unnormalizedLevel
     }
 
     // MARK: - Scratch
@@ -1611,7 +1642,7 @@ final class PCMAudioEngine {
 
         os_unfair_lock_lock(stateLock)
         let oldSamples = samples
-        samples = []
+        samples = DeckPCM(mono: [])
         sampleCount = 0
         _samplesGeneration &+= 1
         _position = 0
@@ -1634,10 +1665,15 @@ final class PCMAudioEngine {
     /// Runs the production render callback without starting an audio device.
     /// Shared by focused PCM tests and future player integration tests.
     func prepareOffline(samples: [Float], looping: Bool = false) {
-        replaceSamples(samples, originalPeak: 1, normalizeAudio: false)
+        prepareOffline(samples: DeckPCM(mono: samples), looping: looping)
+    }
+
+    func prepareOffline(samples: DeckPCM, looping: Bool = false) {
+        // Unity gain, so tests read the samples' own level.
+        replaceSamples(samples, originalPeak: 1, normalizeAudio: false, keepsMonoMixLevel: false)
         isLooping = looping
         if stretchCtx == nil {
-            stretchCtx = SignalsmithStretchCreate(1, sampleRate, true)
+            stretchCtx = SignalsmithStretchCreate(2, sampleRate, true)
         }
         if let ctx = stretchCtx {
             stretchInputLatencySamples = Int(SignalsmithStretchInputLatency(ctx))
@@ -1678,15 +1714,24 @@ final class PCMAudioEngine {
     }
 
     func renderOffline(frameCount: Int) -> [Float] {
-        var output = [Float](repeating: 0, count: frameCount)
-        output.withUnsafeMutableBytes { bytes in
-            var buffer = AudioBufferList(mNumberBuffers: 1, mBuffers: AudioBuffer(
-                mNumberChannels: 1, mDataByteSize: UInt32(bytes.count), mData: bytes.baseAddress
-            ))
-            var isSilence = ObjCBool(false)
-            _ = render(isSilence: &isSilence, frameCount: AVAudioFrameCount(frameCount), outputData: &buffer)
+        renderStereoOffline(frameCount: frameCount).left
+    }
+
+    func renderStereoOffline(frameCount: Int) -> DeckPCM {
+        var left = [Float](repeating: 0, count: frameCount)
+        var right = left
+        let list = AudioBufferList.allocate(maximumBuffers: 2)
+        defer { free(list.unsafeMutablePointer) }
+        left.withUnsafeMutableBytes { l in
+            right.withUnsafeMutableBytes { r in
+                list[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(l.count), mData: l.baseAddress)
+                list[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(r.count), mData: r.baseAddress)
+                var isSilence = ObjCBool(false)
+                _ = render(isSilence: &isSilence, frameCount: AVAudioFrameCount(frameCount),
+                           outputData: list.unsafeMutablePointer)
+            }
         }
-        return output
+        return DeckPCM(left: left, right: right)
     }
 #endif
 }
@@ -1716,8 +1761,8 @@ private final class Crossfader {
     private var mainProgress = Crossfader.length
 
     init() {
-        rendered = .allocate(capacity: Self.tailCapacity * Self.length)
-        rendered.initialize(repeating: 0, count: Self.tailCapacity * Self.length)
+        rendered = .allocate(capacity: 2 * Self.tailCapacity * Self.length)
+        rendered.initialize(repeating: 0, count: 2 * Self.tailCapacity * Self.length)
     }
 
     deinit {
@@ -1749,10 +1794,11 @@ private final class Crossfader {
 
     /// The current voice fades out as `render` continues it; the next voice
     /// fades in. `render` fills one crossfade of frames at unity gain.
-    func fadeOutRendered(curve: UnsafePointer<Float>, render: (UnsafeMutablePointer<Float>, Int) -> Void) {
+    func fadeOutRendered(curve: UnsafePointer<Float>, render: (StereoOutput, Int) -> Void) {
         guard let slot = takeSlot(curve: curve) else { return }
         isRendered[slot] = true
-        render(rendered + slot * Self.length, Self.length)
+        let left = rendered + 2 * slot * Self.length
+        render((left, left + Self.length), Self.length)
     }
 
     private func takeSlot(curve: UnsafePointer<Float>) -> Int? {
@@ -1777,12 +1823,13 @@ private final class Crossfader {
 
     /// Fades `buffer[range]`, the current voice at unity gain, and mixes in
     /// the voices fading out.
-    func apply(to buffer: UnsafeMutablePointer<Float>, range: Range<Int>,
-               samples: UnsafeBufferPointer<Float>, curve: UnsafePointer<Float>) {
+    func apply(to buffer: StereoOutput, range: Range<Int>,
+               samples: DeckPCM.Planes, curve: UnsafePointer<Float>) {
         guard !isIdle else { return }
         var i = range.lowerBound
         while mainProgress < Self.length && i < range.upperBound {
-            buffer[i] *= curve[mainProgress]
+            buffer.left[i] *= curve[mainProgress]
+            buffer.right[i] *= curve[mainProgress]
             mainProgress += 1
             i += 1
         }
@@ -1791,13 +1838,15 @@ private final class Crossfader {
             var step = progress[slot]
             var position = positions[slot]
             let gain = startGains[slot]
-            let source = rendered + slot * Self.length
+            let source = rendered + 2 * slot * Self.length
             var j = range.lowerBound
             while step < Self.length && j < range.upperBound {
-                let value = isRendered[slot]
-                    ? source[step]
-                    : Self.read(samples, at: position, count: readCounts[slot])
-                buffer[j] += value * gain * (1 - curve[step])
+                let left = isRendered[slot] ? source[step]
+                    : Self.read(samples.left, at: position, count: readCounts[slot])
+                let right = isRendered[slot] ? source[Self.length + step]
+                    : Self.read(samples.right, at: position, count: readCounts[slot])
+                buffer.left[j] += left * gain * (1 - curve[step])
+                buffer.right[j] += right * gain * (1 - curve[step])
                 position += slopes[slot]
                 step += 1
                 j += 1
