@@ -1,3 +1,4 @@
+import Accelerate
 import Darwin
 import Foundation
 
@@ -379,6 +380,8 @@ final class FFmpegDecoder {
         private var left = [Float]()
         private var right = [Float]()
         private var pending = Data()
+        /// An aligned copy of each stereo chunk, reused, to split from.
+        private var interleaved = [Float]()
 
         init(channels: Int) {
             self.channels = channels
@@ -402,13 +405,31 @@ final class FFmpegDecoder {
             let remainder = chunk.count % frameBytes
             if remainder > 0 { pending = Data(chunk.suffix(remainder)) }
             guard frames > 0 else { return }
+            let start = left.count
+            left.append(contentsOf: repeatElement(0, count: frames))
             chunk.withUnsafeBytes { bytes in
-                // Data may be unaligned, including its inline representation.
+                // Data may be unaligned, including its inline representation,
+                // so it is only ever copied as bytes.
                 let src = bytes.baseAddress!
-                for i in 0..<frames {
-                    left.append(src.loadUnaligned(fromByteOffset: i * frameBytes, as: Float.self))
-                    if channels == 2 {
-                        right.append(src.loadUnaligned(fromByteOffset: i * frameBytes + 4, as: Float.self))
+                if channels == 1 {
+                    left.withUnsafeMutableBytes { dst in
+                        dst.baseAddress!.advanced(by: start * MemoryLayout<Float>.size)
+                            .copyMemory(from: src, byteCount: frames * frameBytes)
+                    }
+                    return
+                }
+                interleaved.removeAll(keepingCapacity: true)
+                interleaved.append(contentsOf: repeatElement(0, count: frames * channels))
+                interleaved.withUnsafeMutableBytes { dst in
+                    dst.baseAddress!.copyMemory(from: src, byteCount: frames * frameBytes)
+                }
+                right.append(contentsOf: repeatElement(0, count: frames))
+                interleaved.withUnsafeBufferPointer { frame in
+                    left.withUnsafeMutableBufferPointer { l in
+                        right.withUnsafeMutableBufferPointer { r in
+                            cblas_scopy(Int32(frames), frame.baseAddress!, 2, l.baseAddress! + start, 1)
+                            cblas_scopy(Int32(frames), frame.baseAddress! + 1, 2, r.baseAddress! + start, 1)
+                        }
                     }
                 }
             }

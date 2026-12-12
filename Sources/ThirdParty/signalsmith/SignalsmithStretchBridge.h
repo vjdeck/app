@@ -42,8 +42,6 @@ void SignalsmithStretchPrimeMono(SignalsmithStretchRef ctx, const float *input,
 void SignalsmithStretchProcessStereo(SignalsmithStretchRef ctx,
                                     const float *left, const float *right, int inputSamples,
                                     float *outLeft, float *outRight, int outputSamples);
-void SignalsmithStretchOutputSeekStereo(SignalsmithStretchRef ctx,
-                                       const float *left, const float *right, int inputLength);
 void SignalsmithStretchPrimeStereo(SignalsmithStretchRef ctx, const float *left, const float *right,
                                  int historyLength, int preRollLength);
 

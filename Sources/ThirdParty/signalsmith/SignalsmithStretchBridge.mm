@@ -74,12 +74,6 @@ void SignalsmithStretchProcessStereo(SignalsmithStretchRef ctx,
     ctx->stretch.process(inputChans, inputSamples, outputChans, outputSamples);
 }
 
-void SignalsmithStretchOutputSeekStereo(SignalsmithStretchRef ctx,
-                                       const float *left, const float *right, int inputLength) {
-    const float *inputChans[2] = { left, right };
-    ctx->stretch.outputSeek(inputChans, inputLength);
-}
-
 void SignalsmithStretchPrimeStereo(SignalsmithStretchRef ctx, const float *left, const float *right,
                                  int historyLength, int preRollLength) {
     auto &stretch = ctx->stretch;
