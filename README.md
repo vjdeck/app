@@ -6,7 +6,9 @@
 
 ![VJDeck 덱 화면](docs/images/main.png)
 
-> **[최신 버전 다운로드](https://github.com/vjdeck/app/releases/latest/download/VJDeck.dmg)** · Apple Silicon Mac · macOS 15.4 이상
+> **[최신 버전 다운로드](https://github.com/vjdeck/app/releases/latest/download/VJDeck.dmg)** (Apple Silicon Mac) · [인텔 Mac용 다운로드](https://github.com/vjdeck/app/releases/latest/download/VJDeck-Intel.dmg) · macOS 15.4 이상
+>
+> 인텔 앱에는 [Web Browser](#web-browser)가 없습니다.
 
 ## 간단한 사용법
 
@@ -38,7 +40,7 @@
 
 ## Web Browser
 
-`⌘B`나 덱의 **지구본 버튼**으로 Chromium 기반 **Web Browser** 창을 엽니다. 탭에서 재생 중인 영상을 내려받지 않고 바로 덱에 올릴 수 있습니다. 지구본 버튼은 해당 덱에 연결된 탭이 있으면 그 탭을, 없으면 새 탭을 보여 주며 덱 입력은 바꾸지 않습니다.
+`⌘B`나 덱의 **지구본 버튼**으로 Chromium 기반 **Web Browser** 창을 엽니다. 탭에서 재생 중인 영상을 내려받지 않고 바로 덱에 올릴 수 있습니다. Apple Silicon Mac용 앱에서만 쓸 수 있습니다. 지구본 버튼은 해당 덱에 연결된 탭이 있으면 그 탭을, 없으면 새 탭을 보여 주며 덱 입력은 바꾸지 않습니다.
 
 1. 브라우저에서 영상 페이지를 열고 재생합니다.
 2. 툴바의 **Deck** 옆 번호 버튼을 누르면 보고 있는 탭이 그 덱에 연결됩니다. 번호 버튼은 열려 있는 덱만큼 나타나며, 이 탭에 연결된 덱은 하늘색, 다른 탭에 연결된 덱은 주황색으로 표시됩니다. 덱마다 다른 탭을 연결할 수 있고, 브라우저에서 다른 탭으로 옮겨도 연결은 유지됩니다.
