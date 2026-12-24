@@ -1,5 +1,73 @@
 # Changelog
 
+## [2.0.0] - 2026-12-25
+
+메리 크리스마스!
+
+### 신기능
+
+#### 이펙트
+- 덱, 미니덱, Master에 이펙트를 여러 개 이어서 적용합니다. Open → Effects(`⌘E`)나 각 창의 FX 버튼으로 열기
+- 설정 Settings → General → Disable FX에서 기능 자체를 비활성화 가능합니다.
+- 이펙트 30종
+  - Color: Color Adjust, Duotone, Invert, Posterize, Luma Key, Chroma Key
+  - Geometry: Transform, Mirror, Kaleidoscope, Tile, Wave Warp, Displace
+  - Stylize: Pixelate, ASCII Art, Halftone
+  - Blur · Light: Blur, Glow, Edge Detect
+  - Glitch · Motion: RGB Shift, Glitch, Time Glitch, VHS, Feedback, Echo, Strobe
+  - Scene: Title, Clock, Countdown, Time Left, Browser Source
+
+#### 이펙트 자동화
+- Effects 창의 ∿ 버튼을 켜고 컨트롤을 누르면 박자에 맞춰 움직임. 모양은 Pulse, Wave, Ramp, Gate, Random
+- 소리 크기에 맞춰 움직이기. Low·Mid·High·All 중에서 고르고, 덱·웹 탭·마이크 중 들을 소리를 선택
+- On/Off와 체크박스는 16칸 패턴으로, 드롭다운은 다음 또는 무작위 옵션으로 박자에 맞춰 변경
+
+#### Layers와 미니덱
+- Layers: 덱을 레이어로 겹쳐 Master에 출력. Open → Layers(`⌘L`)나 Master Output의 Layers 버튼으로 열기
+- 레이어마다 표시, 불투명도, 블렌드 모드 11종 설정. 드래그로 순서를 바꾸고 그룹으로 묶기. A-B Mix도 레이어 하나로 함께 쌓임
+- 미니덱: 영상 하나를 레이어로 올리는 작은 덱(`⇧⌘N`). 미니덱마다 이펙트와 Syphon 출력 지원 (최대 8개)
+
+#### BPM Clock
+- 앱 전체가 함께 쓰는 박자 시계(Open → BPM Clock). 재생 중인 덱의 BPM을 따르거나(macOS 27 이상) Tap으로 맞춤
+- Quantize: Q 버튼을 Beat나 Bar로 켜면 이펙트 On/Off, 프리셋, 레이어 표시, Master ON/OFF, → A / → B가 다음 박이나 마디 첫 박에 실행
+- Master Output의 Fade 메뉴에서 → A / → B가 넘어가는 길이를 1·2·4·8·16박으로 설정(기본은 Instant)
+- MIDI Clock 출력. 다른 앱에서 MIDI 입력 `VJDeck`을 고르면 같은 박자를 따라감
+
+#### Timecode와 Cue List
+- Timecode: 재생하거나 시간을 직접 입력하는 타임코드와 현재 시각 표시(Open → Timecode). 24–60 fps
+- Cue List: 타임코드의 정해진 시간에 덱, Master Output, 레이어, 이펙트를 실행(Open → Cue List). 재생할 파일은 미리 열어 두고, 실행할 수 없는 큐는 이유를 미리 표시
+
+#### Dashboard
+- 노브, 페이더, 버튼을 원하는 자리에 놓고 이펙트, 프리셋, 재생, 핫큐, 크로스페이더 등에 연결하는 창(Open → Dashboard)
+- 컨트롤 하나로 여러 덱과 Master를 함께 조작. 연결마다 움직이는 범위와 방향 설정
+- 편집 중 빈칸을 누르고 MIDI·OSC 컨트롤러를 만지면 그 입력에 매핑된 컨트롤이 바로 생김
+- 배치와 매핑을 프로파일로 나누고, 여러 창으로 동시에 사용
+
+### 추가
+- Play on Load: 덱 제목 앞의 번개 버튼을 켜면 영상을 열 때 바로 재생
+- Settings → Output → Background에서 덱과 Master Output의 배경을 Transparent나 Black으로 선택(기본 Transparent)
+- ProRes 4444와 FFV1 영상의 투명도 지원
+- Settings → General → Software Update에서 자동 업데이트 켜기/끄기와 Stable·Beta 채널 선택
+
+### 개선
+- 긴 영상도 열자마자 재생되고, 소리는 준비되는 대로 바로 이어짐
+- 파일을 바꿀 때 새 영상이 나올 때까지 이전 화면을 유지해 검은 화면이 끼지 않음
+- 웹 영상을 덱에 올렸을 때 GPU 사용량 감소
+
+### 수정
+- 대부분의 영상에서 검정이 회색으로 떠 화면이 뿌옇게 보이던 문제 수정
+- ProRes와 4:2:2·4:4:4 영상의 색이 완전히 틀리게 나오던 문제 수정
+- AV1처럼 소프트웨어로 디코딩하는 영상의 색이 조금 틀리고, 10비트 영상을 스크럽할 때 화면이 깨지던 문제 수정
+- 알파가 있는 HEVC 영상이 뿌옇게 보이거나 나오지 않던 문제 수정
+- 영상을 연 뒤 재생하기 전까지 검은 화면만 보이던 문제 수정
+- 덱이나 Master 창이 다른 창에 완전히 가려질 때 Syphon 출력이 가끔 1초 멈추던 문제 수정
+- 메뉴나 파일 열기 창이 떠 있는 동안 MIDI와 OSC 입력이 멈추던 문제 수정
+- 멈춘 덱을 Slow 넛지로 되감을 때 화면이 건너뛰거나 설정한 속도를 따르지 않던 문제 수정
+- Slow와 Fast 넛지를 겹쳐 누르면 재생과 탐색이 되지 않던 문제 수정
+- 파일이 바뀌는 순간 조작한 재생 범위나 마커가 새 파일에 저장되던 문제 수정
+- Web Browser를 처음 열 때 드물게 앱이 종료되던 문제 수정
+- 각종 버그 수정
+
 ## [1.10.3] - 2026-12-22
 
 ### 추가
