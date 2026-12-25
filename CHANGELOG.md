@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.2] - 2026-12-25
+
+### 개선
+- Layers의 + 버튼에서 New Deck과 New Mini Deck 중 선택
+- Master Output 창을 420×150까지 줄일 수 있음 (기존 620×160)
+- Browser Source 이펙트 최적화
+
+### 수정
+- 음소거한 웹 탭과 소리를 끈 Browser Source가 새 페이지를 불러오는 동안 소리를 내던 문제 수정
+- Browser Source가 페이지를 다시 불러올 때 이전 페이지의 소리가 잠깐 나던 문제 수정
+
 ## [2.0.1] - 2026-12-25
 
 ### 추가
