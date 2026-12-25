@@ -46,7 +46,9 @@ It needs `gh auth login` with write access to vjdeck/app and vjdeck/cef.
 Missing or empty release notes and missing repository write access stop the
 script before the version changes. If publishing fails after committing, the
 script prints commands to finish the release using the existing commit, tag,
-and assets. Both release commands use `scripts/build-dmg.sh` for building,
+and assets. A beta takes its notes from a file instead
+(`scripts/release.sh X.Y.Z-bN --notes-file FILE`) and publishes the same files as
+a prerelease, with only a tag and no version commit. Both release commands use `scripts/build-dmg.sh` for building,
 signing, and packaging; `--app PATH --output PATH` packages an existing app.
 
 Release builds check `vjdeck/app` on launch. Writable copies directly in

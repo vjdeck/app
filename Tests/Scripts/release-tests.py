@@ -97,6 +97,12 @@ case "$1 $2" in
   'release edit')
     case " $* " in *" --draft=false "*) rm -f "$marker.draft" ;; esac ;;
   'release create')
+    if [ "$repo" = "${TEST_TERM_PUBLISH:-none}" ]; then
+      touch "$marker"
+      kill -TERM "$PPID"
+      sleep 0.5
+      exit 1
+    fi
     if [ "$repo" = "${TEST_FAIL_PUBLISH:-none}" ]; then
       [ "${TEST_PARTIAL:-0}" != 1 ] || touch "$marker"
       exit 1
@@ -111,6 +117,19 @@ esac
         self.stub("xcodebuild", r'''
 printf 'xcodebuild %s\n' "$*" >> "$TEST_LOG"
 [ "${TEST_FAIL_BUILD:-0}" != 1 ] || exit 2
+# TEST_SIGNAL_BUILD=TERM stops release.sh, the parent of build-dmg.sh, like a timeout does.
+if [ -n "${TEST_SIGNAL_BUILD:-}" ]; then
+  release="$(ps -o ppid= -p "$PPID" | tr -d ' ')"
+  kill -"$TEST_SIGNAL_BUILD" "$release"
+  # Closing a terminal signals the script and then its whole process group. The test must have
+  # started release.sh in its own session, so that the group is not the test's.
+  if [ "${TEST_SIGNAL_GROUP:-0}" = 1 ]; then
+    sleep 0.004
+    kill -"$TEST_SIGNAL_BUILD" -- "-$release"
+  fi
+  sleep 0.5
+  exit 2
+fi
 intel=0
 while [ "$#" -gt 0 ]; do
   if [ "$1" = -derivedDataPath ]; then derived=$2; shift; fi
@@ -259,6 +278,33 @@ done
         self.assertEqual(self.git("rev-parse", "HEAD"), self.initial_head)
         self.assertEqual(self.git("status", "--porcelain"), "")
 
+    def test_a_signal_during_the_build_restores_the_version(self):
+        for signal in ["TERM", "HUP"]:
+            for run in [self.release, self.beta]:
+                with self.subTest(signal=signal, run=run.__name__):
+                    result = run(TEST_SIGNAL_BUILD=signal)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("version file was restored", result.stderr)
+                    self.assertEqual(self.git("status", "--porcelain"), "")
+                    self.assertEqual(self.git("rev-parse", "HEAD"), self.initial_head)
+
+    def test_a_second_signal_does_not_stop_the_recovery(self):
+        # Several runs, because the second signal can also come after the recovery.
+        for signal in ["HUP", "TERM"] * 3:
+            with self.subTest(signal=signal):
+                result = subprocess.run(["bash", "scripts/release.sh", "patch"], cwd=self.repo,
+                                        env=dict(self.env, TEST_SIGNAL_BUILD=signal, TEST_SIGNAL_GROUP="1"),
+                                        capture_output=True, text=True, timeout=20, start_new_session=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("version file was restored", result.stderr)
+                self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_a_signal_while_publishing_prints_the_recovery_commands(self):
+        result = self.release(TEST_TERM_PUBLISH="vjdeck/app")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertRegex(result.stderr, r"gh release edit v1\.5\.5 .+ --draft=false\n")
+        self.assertNotIn("Published", result.stdout)
+
     def test_publish_failure_keeps_assets_and_prints_completion_commands(self):
         result = self.release(TEST_FAIL_PUBLISH="vjdeck/app")
         self.assertNotEqual(result.returncode, 0)
@@ -273,7 +319,8 @@ done
         result = self.release(TEST_FAIL_PUBLISH="vjdeck/app", TEST_PARTIAL="1")
         self.assertNotEqual(result.returncode, 0)
         self.assertRegex(result.stderr, r"gh release upload v1\.5\.5 .+ -R vjdeck/app --clobber")
-        self.assertIn("gh release edit v1.5.5 -R vjdeck/app", result.stderr)
+        # An interrupted create leaves a draft: the edit must publish it.
+        self.assertRegex(result.stderr, r"gh release edit v1\.5\.5 -R vjdeck/app .+ --draft=false\n")
 
     def test_push_failure_keeps_local_commit_and_prints_recovery(self):
         hook = self.remote / "hooks/pre-receive"
@@ -554,6 +601,102 @@ done
         self.assertNotIn("codesign", log)
         self.assertNotIn("hdiutil", log)
         self.assertFalse((self.root / "out.dmg").exists())
+
+    def beta(self, *args, **changes):
+        notes = self.root / "beta notes.md"
+        notes.write_text("Beta notes.\n")
+        return self.release("1.6.0-b1", "--notes-file", str(notes), *args, **changes)
+
+    def test_beta_ships_every_file_as_a_prerelease_without_a_version_commit(self):
+        result = self.beta()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Published https://github.com/vjdeck/app/releases/tag/v1.6.0-b1", result.stdout)
+        out = self.repo / "build/beta-1.6.0-b1"
+        log = self.log.read_text().splitlines()
+        create = next(line for line in log if line.startswith("gh release create v1.6.0-b1 "))
+        self.assertTrue(create.endswith(" --prerelease"), create)
+        for name in ["VJDeck.dmg", "VJDeck-1.6.0-b1.zip", "VJDeck-1.6.0-b1-slim.zip",
+                     "VJDeck-1.6.0-b1-components.json", "VJDeck-Intel.dmg", "VJDeck-1.6.0-b1-x86_64.zip"]:
+            self.assertIn(str(out / name), create)
+        self.assertEqual((out / "notes-1.6.0-b1.md").read_text(), "Beta notes.\n")
+        manifest = json.loads((out / "VJDeck-1.6.0-b1-components.json").read_text())
+        self.assertEqual(manifest["slim"], "VJDeck-1.6.0-b1-slim.zip")
+        for name in ["VJDeck-1.6.0-b1.zip", "VJDeck-1.6.0-b1-slim.zip", "VJDeck-1.6.0-b1-x86_64.zip"]:
+            info = plistlib.loads((self.unpack(out / name) / "VJDeck.app/Contents/Info.plist").read_bytes())
+            self.assertEqual((info["CFBundleShortVersionString"], info["CFBundleVersion"]), ("1.6.0-b1", "1.6.0"))
+        # Only the tag is new, on the commit that was there.
+        self.assertEqual(self.version(), "1.5.4")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.initial_head)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/heads/main").split()[0], self.initial_head)
+        self.assertEqual(self.git("ls-remote", "origin", "refs/tags/v1.6.0-b1^{}").split()[0], self.initial_head)
+        self.assertFalse((self.repo / "build/release").exists(), "the stable files are left alone")
+
+    def test_stable_release_is_not_a_prerelease(self):
+        self.assertEqual(self.release().returncode, 0)
+        self.assertNotIn("--prerelease", self.log.read_text())
+
+    def test_beta_dry_run(self):
+        result = self.beta("--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Next version:    1.6.0-b1", result.stdout)
+        self.assertIn("Prerelease:      yes, without a version commit", result.stdout)
+        self.assertNotIn("Bump version", result.stdout)
+        self.assertIn("VJDeck-1.6.0-b1-slim.zip, VJDeck-1.6.0-b1-components.json", result.stdout)
+        self.assertFalse(self.log.exists())
+
+    def test_beta_notes_path_is_relative_to_the_starting_folder(self):
+        (self.repo / "Resources/notes.md").write_text("Beta notes.\n")
+        result = subprocess.run(["bash", "../scripts/release.sh", "1.6.0-b1", "--notes-file", "notes.md", "--dry-run"],
+                                cwd=self.repo / "Resources", env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_beta_needs_notes_and_a_newer_version(self):
+        notes = self.root / "notes.md"
+        notes.write_text("\n")
+        for args, message in [
+                (["1.6.0-b1"], "a beta needs its release notes"),
+                (["1.6.0-b1", "--notes-file"], "--notes-file needs a file"),
+                (["1.6.0-b1", "--notes-file", str(self.root / "none.md")], "cannot read the release notes"),
+                (["1.6.0-b1", "--notes-file", str(notes)], "must contain release notes"),
+                (["1.5.4-b2", "--notes-file", str(notes)], "must be greater than current version 1.5.4"),
+                (["1.6.0-b0", "--notes-file", str(notes)], "is not x.y.z or x.y.z-bN"),
+                (["1.6.0-rc1", "--notes-file", str(notes)], "is not x.y.z or x.y.z-bN"),
+                (["1.5.5", "--notes-file", str(notes)], "--notes-file is only for betas")]:
+            with self.subTest(args=args):
+                result = self.release(*args, "--dry-run") if args[-1] != "--notes-file" else self.release(*args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+    def test_beta_build_failure_restores_the_version(self):
+        result = self.beta(TEST_FAIL_BUILD="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("version file was restored", result.stderr)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.git("tag"), "")
+
+    def test_beta_publish_failure_prints_commands_that_push_only_the_tag(self):
+        result = self.beta(TEST_FAIL_PUBLISH="vjdeck/app")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("git push --atomic origin v1.6.0-b1\n", result.stderr)
+        self.assertRegex(result.stderr, r"gh release create v1\.6\.0-b1 .+ --notes-file \S.* --prerelease\n")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_beta_partial_publish_recovery_stays_a_prerelease(self):
+        result = self.beta(TEST_FAIL_PUBLISH="vjdeck/app", TEST_PARTIAL="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertRegex(result.stderr, r"gh release edit v1\.6\.0-b1 .+ --draft=false --prerelease\n")
+
+    def test_beta_push_failure_leaves_the_tag_and_the_version_file(self):
+        hook = self.remote / "hooks/pre-receive"
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        result = self.beta()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("git push --atomic origin v1.6.0-b1\n", result.stderr)
+        self.assertEqual(self.git("rev-parse", "v1.6.0-b1^{}"), self.initial_head)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertNotIn("gh release create v1.6.0-b1", self.log.read_text())
 
 
 if __name__ == "__main__":
