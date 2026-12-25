@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.0.1] - 2026-12-25
+
+### 추가
+- Cue List의 Go 옆에 Restart 버튼(⏮) 추가.
+- 큐 리스트를 CSV로 내보내고 가져오기. Cue List의 목록 이름을 누르면 나오는 메뉴에서 Import CSV…, Export CSV… 선택.
+
+### 개선
+- 레이아웃이 창 배치와 매핑뿐 아니라 Master Output, Layers, 이펙트와 프리셋, Cue List, Dashboard, 덱별 설정, 설정 창의 값까지 저장
+
 ## [2.0.0] - 2026-12-25
 
 메리 크리스마스!
