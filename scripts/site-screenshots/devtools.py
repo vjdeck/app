@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Drives a page in the copy's Web Browser over the DevTools protocol.
 
+    devtools.py <port> <url substring> open <url>            go to another page in the same tab
     devtools.py <port> <url substring> video [timeout]       wait until the page's <video> has loaded its metadata
     devtools.py <port> <url substring> seek <seconds> play|pause
     devtools.py <port> <url substring> hover <css selector> [x fraction] [y fraction]
@@ -128,7 +129,9 @@ RECT = '''(() => {
 
 def run(port, url_part, command, args):
     tools = connect(port, url_part)
-    if command == 'video':
+    if command == 'open':
+        tools.call('Page.navigate', url=args[0])
+    elif command == 'video':
         deadline = time.time() + (float(args[0]) if args else 60)
         while not evaluate(tools, VIDEO_READY):
             if time.time() > deadline:

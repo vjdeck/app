@@ -1,73 +1,60 @@
 #!/usr/bin/env python3
-"""compose.py <raw dir> <out dir> [decks|browser]
+"""compose.py <raw dir> <out dir>
 
 Turns capture.sh's raw window captures (2x, no shadow, transparent rounded corners)
-into the images vjdeck.github.io uses. Window positions below must match capture.sh.
-Only whole windows are placed side by side or cropped; nothing inside a window is edited.
+into the images vjdeck.github.io uses. Only whole windows are placed beside or over each
+other; nothing inside a window is edited.
 """
 import sys
 from pathlib import Path
-from PIL import Image
+from PIL import Image, ImageFilter
 
 raw, out = Path(sys.argv[1]), Path(sys.argv[2])
-# capture.sh composes the decks images while the browser session runs.
-only = sys.argv[3] if len(sys.argv) > 3 else None
 out.mkdir(parents=True, exist_ok=True)
-SITE_BG = (14, 16, 20)   # the site's section background, under rounded window corners
 HERO_BG = (8, 9, 11)
+SITE_BG = (14, 16, 20)   # behind the detail images on the site
+EDGE = (255, 255, 255, 40)  # a hairline, so a window over another one stands out
 
 
 def load(name):
     return Image.open(raw / f'{name}.png').convert('RGBA')
 
 
-def flatten(im, bg):
-    base = Image.new('RGBA', im.size, bg + (255,))
-    base.alpha_composite(im)
-    return base.convert('RGB')
+def compose(name, windows, margin, bg, width=None, lift=False):
+    """Places (capture, x, y) windows, back to front, in points. `lift` adds a shadow and an edge."""
+    windows = [(load(n), x * 2, y * 2) for n, x, y in windows]
+    left, top = min(x for _, x, _ in windows) - margin * 2, min(y for _, _, y in windows) - margin * 2
+    size = (max(x + im.width for im, x, _ in windows) + margin * 2 - left,
+            max(y + im.height for im, _, y in windows) + margin * 2 - top)
+    canvas = Image.new('RGBA', size, bg + (255,))
+    for im, x, y in windows:
+        at = (x - left, y - top)
+        if lift:
+            shape = Image.new('L', size)
+            shape.paste(im.getchannel('A'), at)
+            shadow = Image.new('RGBA', size, (0, 0, 0, 0))
+            shadow.putalpha(shape.filter(ImageFilter.GaussianBlur(28)).point(lambda a: a * 7 // 10))
+            canvas.alpha_composite(shadow, (0, 12), (0, 0, size[0], size[1] - 12))
+            edge = Image.new('RGBA', size, EDGE)
+            edge.putalpha(shape.filter(ImageFilter.MaxFilter(5)).point(lambda a: a * EDGE[3] // 255))
+            canvas.alpha_composite(edge)
+        canvas.alpha_composite(im, at)
+    if width:
+        canvas = canvas.resize((width, round(size[1] * width / size[0])), Image.LANCZOS)
+    canvas.convert('RGB').save(out / f'{name}.png', optimize=True)
+    print(f'{name}.png {canvas.width}x{canvas.height}')
 
 
-def save(im, name):
-    im.save(out / f'{name}.png', optimize=True)
-    print(f'{name}.png {im.size[0]}x{im.size[1]}')
+# The places the windows have in capture.sh.
+compose('hero', [
+    ('hero-master', 40, 40), ('hero-deck1', 40, 592), ('hero-deck2', 40, 768), ('hero-layers', 630, 592),
+    ('hero-effects', 966, 40), ('hero-clock', 966, 509), ('hero-dashboard', 966, 669),
+], 18, HERO_BG)
 
-
-if only in (None, 'decks'):
-    # Deck and Master Output windows as they are.
-    save(flatten(load('sync'), SITE_BG), 'sync')
-    save(flatten(load('midi'), SITE_BG), 'midi')
-    save(flatten(load('master-output'), SITE_BG), 'master-output')
-
-    # Waveform: the right half of Deck 1 with its hot cue row, from the waveform to the pads.
-    save(flatten(load('hotcues'), SITE_BG).crop((524, 64, 1148, 392)), 'waveform')
-
-    # Hero: the five windows where capture.sh placed them (points), on a dark backdrop.
-    layout = [(n, int(x), int(y)) for n, x, y in
-              (line.split() for line in (raw / 'hero-layout.txt').read_text().splitlines())]
-    margin = 18
-    wins = [(load(n), x, y) for n, x, y in layout]
-    left = min(x for _, x, _ in wins) - margin
-    top = min(y for _, _, y in wins) - margin
-    right = max(x + im.width // 2 for im, x, _ in wins) + margin
-    bottom = max(y + im.height // 2 for im, _, y in wins) + margin
-    hero = Image.new('RGBA', ((right - left) * 2, (bottom - top) * 2), HERO_BG + (255,))
-    for im, x, y in wins:
-        hero.alpha_composite(im, ((x - left) * 2, (y - top) * 2))
-    save(hero.convert('RGB'), 'hero')
-
-
-if only in (None, 'browser'):
-    # Web Browser: the browser with the linked Deck 1 over its lower-left corner, scaled to 1200 wide.
-    browser, deck = load('browser'), load('browser-deck')
-    bw, bh = browser.width // 2, browser.height // 2
-    dx, dy = -28, bh - 92          # deck position relative to the browser, in points
-    pad = 24
-    x0 = min(0, dx) - pad
-    y0 = -pad
-    x1 = max(bw, dx + deck.width // 2) + pad
-    y1 = max(bh, dy + deck.height // 2) + pad
-    canvas = Image.new('RGBA', ((x1 - x0) * 2, (y1 - y0) * 2), (0, 0, 0, 0))
-    canvas.alpha_composite(browser, (-x0 * 2, -y0 * 2))
-    canvas.alpha_composite(deck, ((dx - x0) * 2, (dy - y0) * 2))
-    scale = 1200 / canvas.width
-    save(canvas.resize((1200, round(canvas.height * scale)), Image.LANCZOS), 'web-browser')
+detail = dict(margin=24, bg=SITE_BG, width=1400, lift=True)
+compose('master-output', [('master', 0, 0), ('layers', 400, 330)], **detail)
+compose('effects', [('effects-master', 0, 0), ('effects-deck', -40, 400), ('effects', 500, 126)], **detail)
+compose('web-browser', [('browser', 0, 0), ('browser-deck', -28, 548)], **detail)
+compose('waveform', [('waveform', 0, 0), ('waveform-clock', 0, 212)], **detail)
+compose('cue-list', [('cue-list', 0, 0), ('timecode', 190, 358)], **detail)
+compose('dashboard', [('dashboard-mapping', 110, 0), ('hero-dashboard', 0, 150)], **detail)

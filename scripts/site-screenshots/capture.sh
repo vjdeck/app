@@ -2,12 +2,10 @@
 # Retakes the vjdeck.github.io screenshots from an isolated copy of VJDeck.
 #
 #   scripts/site-screenshots/capture.sh [--app /Applications/VJDeck.app] [--work DIR] [--site DIR]
-#                                       [--only decks|browser]
 #
 # --app   the VJDeck build to photograph (default /Applications/VJDeck.app)
 # --work  scratch folder for media, the app copy and raw captures (kept for reruns)
 # --site  a vjdeck.github.io checkout; the finished images are copied to its images/
-# --only  run one session and keep the other's raw captures from an earlier run
 #
 # Everything runs in the background through Accessibility actions on the copy's own
 # windows: no mouse, no keystrokes, no focus change. Windows still appear on the main
@@ -18,13 +16,11 @@ HERE=${0:A:h}
 APP_SRC=/Applications/VJDeck.app
 WORK=${TMPDIR:-/tmp/}vjdeck-site-shots
 SITE=
-ONLY=
 while (( $# )); do
   case $1 in
     --app) APP_SRC=${2:A}; shift 2 ;;
     --work) WORK=${2:A}; shift 2 ;;
     --site) SITE=${2:A}; shift 2 ;;
-    --only) ONLY=$2; shift 2 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
 done
@@ -38,22 +34,28 @@ OUT=$WORK/out
 BIN=$WORK/bin
 SUPPORT="$HOMEDIR/Library/Application Support/VJDeck"
 WAVEFORMS="$HOMEDIR/Library/Caches/VJDeck/waveforms"
-SINTEL="$MEDIA/Sintel - Blender Open Movie.mp4"
-TEARS="$MEDIA/Tears of Steel - Blender Open Movie.mp4"
-CHARGE="$MEDIA/Charge - Blender Open Movie.mp4"
+FILM="$MEDIA/Coffee Run - Blender Open Movie.mp4"
 SHADERTOY_URL='https://www.shadertoy.com/embed/mtyGWy?gui=true&t=12&paused=false&muted=true'
 YOUTUBE_URL='https://www.youtube.com/watch?v=WhWc3b3KhnY' # Spring, Blender Studio, CC BY, 7:44
 OSC_PORT=47999
-DEVTOOLS_PORT=47998 # the copy's CEF DevTools, browser session only (127.0.0.1)
+DEVTOOLS_PORT=47998 # the copy's CEF DevTools (127.0.0.1)
 BLACKHOLE='{"device":{"uid":"BlackHole2ch_UID","name":"BlackHole 2ch"}}'
 
-# Window layout in points on the main display. The hero image keeps these positions.
-# The browser's minimum size is 700x480 and the playlist's minimum height is 333.
-MO=(40 80 578 480)    # Master Output
-D1=(40 572)           # Deck 1 (578x164, or 578x200 with hot cues)
-D2=(40 748)           # Deck 2
-BR=(630 80 700 480)   # Web Browser
-PL=(630 572 700 340)  # Playlist
+# Window layout in points on the main display. The hero image keeps the places of the first
+# seven; the rest stand to the right of them. No window covers another, or it stops drawing.
+MO=(40 40 914 540)      # Master Output
+D1=(40 592)             # Deck 1 (578x164, or 578x200 with hot cues)
+D2=(40 768)             # Deck 2
+LY=(630 592 324 340)    # Layers
+FX=(966 40 444 457)     # Effects
+BC=(966 509 444 148)    # BPM Clock
+DB=(966 669 444 263)    # Dashboard "Live"
+BR=(1500 40 700 539)    # Web Browser: its page is 16:9, like the film
+M1=(1500 600)           # Mini 1
+M2=(1500 896)           # Mini 2
+TC=(1860 600 312 79)    # Timecode
+CL=(1860 700 460 400)   # Cue List
+DM=(1860 1110 444 263)  # Dashboard "Mixer"
 
 log() { print -r -- $'\e[36m==>\e[0m' "[${SECONDS}s] $*"; }
 ax() { "$BIN/ax" "$@"; }
@@ -63,7 +65,7 @@ ax() { "$BIN/ax" "$@"; }
 build_tools() {
   mkdir -p "$BIN"
   local src
-  for src in ax seed-library; do
+  for src in ax; do
     if [[ ! -x $BIN/$src || $HERE/$src.swift -nt $BIN/$src ]]; then
       swiftc -O "$HERE/$src.swift" -o "$BIN/$src"
     fi
@@ -87,34 +89,45 @@ reset_state() { # <browser url>
   rm -rf "${HOMEDIR:?}"
   mkdir -p "$SUPPORT" "$WAVEFORMS"
   defaults delete $BID >/dev/null 2>&1 || true
-  "$BIN/seed-library" "$SUPPORT/playlists.json" "Open Movies" "$SINTEL" "$TEARS" "$CHARGE" >/dev/null
-  # Hot cues, markers and a loop range, as if they had been set by hand.
-  python3 "$HERE/seed-cues.py" "$WAVEFORMS" "$SINTEL" \
-    --hotcues 0.06,0.19,0.31,0.43,0.55,0.66,0.78 --markers 0.13,0.49 --range 0,0.8667 >/dev/null
-  python3 "$HERE/seed-cues.py" "$WAVEFORMS" "$TEARS" \
-    --hotcues 0.12,0.27,0.40,0.52,0.61,0.74 --markers 0.33,0.69 --range 0,0.8667 >/dev/null
+  # In seconds of the film: the wedding, the ferris wheel and the other places it runs through.
+  python3 "$HERE/seed-cues.py" "$WAVEFORMS" "$FILM" $(python3 - <<'PY'
+length = 184.69
+norm = lambda *seconds: ','.join(f'{s / length:.5f}' for s in seconds)
+print('--hotcues', norm(6, 14, 22, 28, 36, 72, 124), '--markers', norm(20, 60), '--range', norm(0, 160))
+PY
+  ) >/dev/null
   local d=(defaults write $BID)
   $d VJDeck.tutorialShown.rateFaderV2 -bool true
   $d NSQuitAlwaysKeepsWindows -bool false
-  $d masterOutputBlendMode -int 3 # Wipe
-  $d masterOutputCrossfade -float 0.5
+  # Deck 1 fills A; Deck 2 and Mini 1 are layers over it (seed-show.py).
+  $d masterOutputBlendMode -int 1 # Crossfade
+  $d masterOutputCrossfade -float 0
   $d masterOutputDeckA -int 1
-  $d masterOutputDeckB -int 2
+  $d masterOutputDeckB -int 0     # None
+  local show=($(python3 "$HERE/seed-show.py" "$SUPPORT" "$FILM"))
+  $d masterOutputLayerStack -data $show[1]
+  $d DashboardMappings_206 -data $show[2]
+  # Both Dashboard windows are open from the start: AppKit frames, from the bottom of the display.
+  local screen=$(osascript -e 'tell application "Finder" to get item 4 of (get bounds of window of desktop)')
+  $d dashboardWindowState_205 -array -float $DB[1] -float $((screen - DB[2] - DB[4])) -float $DB[3] -float $DB[4]
+  $d dashboardWindowState_206 -array -float $DM[1] -float $((screen - DM[2] - DM[4])) -float $DM[3] -float $DM[4]
+  $d midiClockOutput -bool false  # no second "VJDeck" MIDI port beside the user's app
   $d webBrowserLastURL -string "$1"
   # Deck audio goes to BlackHole 2ch, so nothing plays out loud, and Auto Sync listens there.
   $d audioOutputDeviceSelection -data "$(print -rn -- $BLACKHOLE | xxd -p | tr -d '\n')"
   $d audioInputDeviceSelection -data "$(print -rn -- $BLACKHOLE | xxd -p | tr -d '\n')"
-  # OSC drives what has no Accessibility control: Deck 1's rate fader and Deck 2's volume.
+  # OSC drives what has no Accessibility control: Deck 2's rate fader and Deck 1's volume.
   $d oscEnabled -bool true
   $d oscPort -int $OSC_PORT
   local map='{"action":"%s","inputKind":"osc","channel":255,"noteOrCC":0,"isCC":true,"deviceID":0,"deviceName":"All","oscAddress":"%s","relativeDirection":1}'
-  $d OSCMappings_deck1 -data "$(printf "[$map]" "Rate Fader" /shots/deck1/rate | xxd -p | tr -d '\n')"
-  $d OSCMappings_deck2 -data "$(printf "[$map]" "Volume" /shots/deck2/volume | xxd -p | tr -d '\n')"
+  $d OSCMappings_deck1 -data "$(printf "[$map]" "Volume" /shots/deck1/volume | xxd -p | tr -d '\n')"
+  $d OSCMappings_deck2 -data "$(printf "[$map]" "Rate Fader" /shots/deck2/rate | xxd -p | tr -d '\n')"
 }
 
 # ---------------------------------------------------------------- app control
 
 P=
+DECK= # Deck 1's window index at launch
 MIC_WATCH=
 launch() { # [app arguments]: passed on to CEF as well
   log "launching the copy"
@@ -128,7 +141,13 @@ launch() { # [app arguments]: passed on to CEF as well
     sleep 0.2
   done
   [[ -n $P ]] || { echo "the copy did not start" >&2; exit 1; }
-  ax waitfor $P 0 "Play/Pause" 30 >/dev/null
+  # The Dashboard windows open with Deck 1, so the deck is not always the first window.
+  for i in {1..150}; do
+    DECK=$(ax axwins $P | awk '/Identifier=VJDeck.deck /{print $1; exit}') || true
+    [[ -n $DECK ]] && return
+    sleep 0.2
+  done
+  echo "Deck 1 did not open" >&2; exit 1
 }
 
 quit_app() {
@@ -147,18 +166,27 @@ cleanup() {
 cgid() { ax cgid $P "$@"; }                 # CGWindowID of the window at x y
 shoot() { screencapture -x -o -l "$(cgid $1 $2)" "$RAW/$3.png"; }  # x y name
 
-place_new_deck() { # x y: move the deck window that is not yet placed, once it is there
+shoot_all() { # "x y name"...: at the same moment, so a playing film matches across windows
+  local w ids=() names=() pids=() i
+  for w in "$@"; do
+    ids+=($(cgid ${${(s: :)w}[1]} ${${(s: :)w}[2]})) names+=(${${(s: :)w}[3]})
+  done
+  for i in {1..$#ids}; do screencapture -x -o -l $ids[i] "$RAW/$names[i].png" & pids+=($!); done
+  wait $pids
+}
+
+place_new() { # window identifier, x y: move the new window of that kind once it is there
   local i line
   for i in {1..100}; do
     for line in "${(@f)$(ax axwins $P)}"; do
-      [[ $line == *VJDeck.deck* ]] || continue
-      [[ $line == *"@${D1[1]},${D1[2]} "* || $line == *"@${D2[1]},${D2[2]} "* ]] && continue
-      ax frame $P ${line%% *} $1 $2 0 0 >/dev/null
+      [[ $line == *"Identifier=$1 "* ]] || continue
+      [[ $line == *"@${D1[1]},${D1[2]} "* || $line == *"@${M1[1]},${M1[2]} "* ]] && continue
+      ax frame $P ${line%% *} $2 $3 0 0 >/dev/null
       return
     done
     sleep 0.05
   done
-  echo "no unplaced deck window" >&2; exit 1
+  echo "no new $1 window" >&2; exit 1
 }
 
 open_window() { # menu item, x y w h
@@ -230,80 +258,31 @@ PY
   return 1
 }
 
+effect_row() { ax pressf $P "@${FX[1]},${FX[2]}" "$1" $2 >/dev/null; }  # help text, row from 0
+
 # ---------------------------------------------------------------- shots
 
-session_decks() {
-  reset_state "$SHADERTOY_URL"
-  launch
-  ax frame $P 0 ${D1[1]} ${D1[2]} 0 0 >/dev/null
+open_windows() {
+  ax frame $P $DECK $D1[1] $D1[2] 0 0 >/dev/null
+  load 1 "$FILM"
   ax menu $P Open "New Deck" >/dev/null
-  place_new_deck ${D2[1]} ${D2[2]}
-  open_window Playlist ${PL[@]}
+  place_new VJDeck.deck $D2[1] $D2[2]
+  open_window "Web Browser" $BR    # first, so the shader loads meanwhile
+  ax menu $P Open "New Mini Deck" >/dev/null
+  place_new VJDeck.miniDeck $M1[1] $M1[2]
+  ax menu $P Open "New Mini Deck" >/dev/null
+  place_new VJDeck.miniDeck $M2[1] $M2[2]
+  open_window "Master Output" $MO
+  open_window Layers $LY
+  open_window Effects $FX
+  open_window "BPM Clock" $BC
+  open_window Timecode $TC
+  open_window "Cue List" $CL
+  ax pressx $P "@${FX[1]},${FX[2]}" "●  Master" >/dev/null
+}
+
+connect_shader() {
   local br="@${BR[1]},${BR[2]}"
-
-  log "sync.png: Deck 2 follows Deck 1's audio at +2%"
-  load 1 "$TEARS"; load 2 "$TEARS"
-  wait_ready 1; wait_ready 2
-  osc /shots/deck2/volume 0     # Deck 2 stays silent, so Auto Sync hears only Deck 1
-  osc /shots/deck1/rate 0.6     # +2.0% with the default ±10% fader
-  hot_cue 1 5     # a loud stretch, so the waveform has body
-  hot_cue 2 2
-  sleep 1         # Auto Sync needs some of Deck 1's audio to lock onto
-  press 2 "Auto Sync"
-  wait_synced ${D2[1]} ${D2[2]}
-  # Auto Sync keeps trimming the rate to hold phase, so the badge wanders around the
-  # reference's own rate. Keep a picture only when the badge reads x1.02 right before
-  # and right after it.
-  local d2=$(deck 2) id=$(cgid ${D2[1]} ${D2[2]}) tries ok=0
-  for tries in {1..30}; do
-    ax waitfor $P $d2 "x1.02" 30 >/dev/null || break
-    screencapture -x -o -l $id "$RAW/sync.png"
-    ax find $P $d2 "x1.02" | grep -q 'value=x1\.02' && { ok=1; break; }
-  done
-  (( ok )) || echo "the rate badge never held x1.02 for a picture" >&2
-  press 2 "Auto Sync"
-  osc /shots/deck1/rate 0.5
-  osc /shots/deck2/volume 1
-  pause_deck 1; pause_deck 2
-
-  log "waveform.png: hot cues, markers and a loop on Deck 1"
-  load 1 "$SINTEL"
-  wait_ready 1
-  press 1 "Show 8 hot cue"
-  ax waitfor $P "$(deck 1)" "Hot Cue 7 —" 5 >/dev/null
-  hot_cue 1 7
-  sleep 3.5       # far enough past the cue that its line leaves the zoomed waveform
-  pause_deck 1
-  sleep 0.3
-  shoot ${D1[1]} ${D1[2]} hotcues
-  press 1 "Hide hot cue"
-  ax gone $P "$(deck 1)" "Hot Cue 7 —" 5 >/dev/null
-
-  log "midi.png: input mapping mode"
-  hot_cue 1 5
-  sleep 3.5       # as above
-  pause_deck 1
-  ax pressin $P "$(deck 1)" 508 144 >/dev/null   # the 🔗 mapping button
-  ax waitfor $P "$(deck 1)" "JOG (RING)" 5 >/dev/null || true
-  sleep 0.3
-  shoot ${D1[1]} ${D1[2]} midi
-  ax pressin $P "$(deck 1)" 508 144 >/dev/null
-  ax gone $P "$(deck 1)" "JOG (RING)" 5 >/dev/null || true
-
-  log "master-output.png: Wipe between Deck 1 and Deck 2"
-  # The browser opens now, so Shadertoy loads during this shot. Not earlier: the embed
-  # hides its title and controls after a while.
-  open_window "Web Browser" ${BR[@]}
-  hot_cue 1 6
-  hot_cue 2 6
-  open_window "Master Output" ${MO[1]} ${MO[2]} 680 460
-  sleep 5.5       # Sintel's close-up
-  pause_deck 1; pause_deck 2
-  sleep 0.3
-  shoot ${MO[1]} ${MO[2]} master-output
-
-  log "hero.png: a Shadertoy canvas on Deck 2 next to Deck 1, the mix and the playlist"
-  ax frame $P "@${MO[1]},${MO[2]}" ${MO[@]} >/dev/null
   # A fresh profile sometimes gets Cloudflare's check ("Just a moment...") first; it
   # usually clears by itself, or after a reload.
   if ! ax waitfor $P $br "Embed - Shadertoy" 45 >/dev/null; then
@@ -313,27 +292,104 @@ session_decks() {
   ax pressx $P $br "Canvas" >/dev/null
   ax pressw $P $br "Connect this tab to Deck 2" 10 >/dev/null
   ax waitfor $P "$(deck 2)" "Shadertoy" 10 >/dev/null
-  hot_cue 1 7
-  sleep 3         # Deck 1 moves on from the cue, as in waveform.png
-  pause_deck 1
-  sleep 0.3
-  local w
-  print -l "hero-master ${MO[1]} ${MO[2]}" "hero-deck1 ${D1[1]} ${D1[2]}" "hero-deck2 ${D2[1]} ${D2[2]}" \
-    "hero-browser ${BR[1]} ${BR[2]}" "hero-playlist ${PL[1]} ${PL[2]}" > "$RAW/hero-layout.txt"
-  for w in "${MO[1]} ${MO[2]} hero-master" "${BR[1]} ${BR[2]} hero-browser" "${D1[1]} ${D1[2]} hero-deck1" \
-           "${D2[1]} ${D2[2]} hero-deck2" "${PL[1]} ${PL[2]} hero-playlist"; do
-    shoot ${=w}
-  done
-  quit_app
 }
 
-session_browser() {
+shoot_show() {
+  local fx="@${FX[1]},${FX[2]}" ly="@${LY[1]},${LY[2]}" row
+  log "hero.png: the film, the shader and the titles on Master, with the windows that made it"
+  for row in 1 2 3; do effect_row "Show or hide parameters" $row; done
+  wait_ready 1
+  hot_cue 1 3
+  sleep 4.2       # the ferris wheel
+  shoot_all "$MO[1] $MO[2] hero-master" "$D1[1] $D1[2] hero-deck1" "$D2[1] $D2[2] hero-deck2" \
+    "$LY[1] $LY[2] hero-layers" "$FX[1] $FX[2] hero-effects" "$BC[1] $BC[2] hero-clock" \
+    "$DB[1] $DB[2] hero-dashboard"
+
+  log "master-output.png: Master Output and Layers"
+  ax frame $P "@${MO[1]},${MO[2]}" $MO[1] $MO[2] 680 460 >/dev/null
+  ax frame $P $ly $LY[1] $LY[2] 324 218 >/dev/null
+  hot_cue 1 3
+  sleep 1.8       # the diner under the wheel
+  shoot_all "$MO[1] $MO[2] master" "$LY[1] $LY[2] layers"
+
+  log "effects.png: the same film with and without a chain of effects"
+  ax pressx $P $ly OFF >/dev/null
+  effect_row "Show or hide parameters" 3
+  effect_row "Show or hide parameters" 0
+  effect_row "Turn the effect on or off" 0
+  ax frame $P $fx $FX[1] $FX[2] 412 454 >/dev/null
+  hot_cue 1 3
+  sleep 3.4       # the wheel; the angle moves with the beat, so it is the same each time
+  shoot_all "$MO[1] $MO[2] effects-master" "$D1[1] $D1[2] effects-deck" "$FX[1] $FX[2] effects"
+  pause_deck 1
+  effect_row "Turn the effect on or off" 0
+  ax pressx $P $ly ON >/dev/null
+}
+
+shoot_dashboard() {
+  log "dashboard.png: a Dashboard profile in mapping mode, for behind the one of hero.png"
+  local dm="@${DM[1]},${DM[2]}"
+  ax pressf $P $dm "Input Mapping" >/dev/null
+  sleep 0.5
+  shoot $DM[1] $DM[2] dashboard-mapping
+  ax pressf $P $dm "Input Mapping" >/dev/null
+}
+
+shoot_cue_list() {
+  log "cue-list.png: the cue list runs the show from 00:00 to 00:26"
+  # Both draw their time only while they can be seen, and another app's window may cover the
+  # right of the display. They opened last, so they stand before the copy's other windows here.
+  local tc=@60,60 cl=@60,150
+  ax frame $P "@${TC[1]},${TC[2]}" 60 60 0 0 >/dev/null
+  ax frame $P "@${CL[1]},${CL[2]}" 60 150 0 0 >/dev/null
+  ax pressf $P $tc "Restart from" >/dev/null
+  ax pressf $P $tc "Play/Pause" >/dev/null
+  sleep 26
+  shoot_all "60 60 timecode" "60 150 cue-list"
+  ax pressf $P $tc "Play/Pause" >/dev/null
+  PLAYING[1]=1    # by the first cue
+  pause_deck 1
+  ax frame $P $tc $TC[1] $TC[2] 0 0 >/dev/null
+  ax frame $P $cl $CL[1] $CL[2] 0 0 >/dev/null
+}
+
+shoot_waveform() {
+  log "waveform.png: Deck 1 follows what it hears at +2%, with its hot cues and beats"
+  load 2 "$FILM"
+  wait_ready 2
+  osc /shots/deck1/volume 0     # Deck 1 stays silent, so Auto Sync hears only Deck 2
+  osc /shots/deck2/rate 0.6     # +2.0% with the default ±10% fader
+  press 1 "Show 8 hot cue"
+  ax waitfor $P "$(deck 1)" "Hot Cue 7 —" 5 >/dev/null
+  ax frame $P "@${BC[1]},${BC[2]}" $BC[1] $BC[2] 578 148 >/dev/null
+  hot_cue 2 5
+  hot_cue 1 5
+  sleep 1         # Auto Sync needs some of Deck 2's audio to lock onto
+  press 1 "Auto Sync"
+  wait_synced $D1[1] $D1[2]
+  # Auto Sync keeps trimming the rate to hold phase, so the badge wanders around the
+  # reference's own rate. Keep a picture only when the badge reads x1.02 right before
+  # and right after it.
+  local tries ok=0
+  for tries in {1..30}; do
+    ax waitfor $P $(deck 1) "x1.02" 30 >/dev/null || break
+    shoot_all "$D1[1] $D1[2] waveform" "$BC[1] $BC[2] waveform-clock"
+    ax find $P $(deck 1) "x1.02" | grep -q 'value=x1\.02' && { ok=1; break; }
+  done
+  (( ok )) || echo "the rate badge never held x1.02 for a picture" >&2
+  press 1 "Auto Sync"
+  pause_deck 1; pause_deck 2
+  press 1 "Hide hot cue"
+  osc /shots/deck2/rate 0.5
+  osc /shots/deck1/volume 1
+}
+
+shoot_browser() {
   log "web-browser.png: a YouTube video on Deck 1"
-  reset_state "$YOUTUBE_URL"
-  launch --remote-debugging-port=$DEVTOOLS_PORT
-  ax frame $P 0 ${D1[1]} ${D1[2]} 0 0 >/dev/null
-  open_window "Web Browser" 40 80 960 640
-  local br=@40,80 dt=("$HERE/devtools.py" $DEVTOOLS_PORT youtube.com/watch)
+  local br="@${BR[1]},${BR[2]}" dt=("$HERE/devtools.py" $DEVTOOLS_PORT)
+  python3 $dt shadertoy open "$YOUTUBE_URL"
+  ax frame $P $br $BR[1] $BR[2] 960 640 >/dev/null
+  dt+=(youtube.com/watch)
   python3 $dt video 60
   python3 $dt seek 140 play    # just before the frame below, so its audio is analyzed by then
   ax pressx $P $br "Video" >/dev/null
@@ -347,12 +403,13 @@ session_browser() {
   python3 $dt seek 142.4 pause
   python3 $dt hover '#movie_player' 0.5 0.4
   sleep 2.5       # the controls fade in, the tab's speaker icon goes away
-  shoot 40 80 browser
-  shoot ${D1[1]} ${D1[2]} browser-deck
-  quit_app
+  shoot_all "$BR[1] $BR[2] browser" "$D1[1] $D1[2] browser-deck"
 }
 
 # ---------------------------------------------------------------- main
+
+# `SHOTS_LIB=1 source capture.sh` gives the functions alone, to try a step by hand.
+[[ -n ${SHOTS_LIB:-} ]] && return 0
 
 mkdir -p "$WORK" "$RAW" "$OUT"
 build_tools
@@ -363,22 +420,20 @@ for stale in $(pgrep -f "$COPY/Contents/MacOS/VJDeck"); do "$HERE/quit.sh" $stal
 pkill -f "$HERE/allowmic.sh" || true
 # Also after a failed step: quit the copy, drop its defaults. When errexit ends the script,
 # zsh runs neither an `always` block nor the EXIT trap, but it does run TRAPZERR first.
-TRAPZERR() { cleanup; }
+TRAPZERR() { print -u2 "failed: $funcfiletrace[1]"; cleanup; }
 TRAPINT() { cleanup; return 130; }
 trap cleanup EXIT
-if [[ $ONLY == (|decks) ]]; then
-  session_decks
-  # The decks images are composed while the browser session runs.
-  [[ -z $ONLY ]] && { python3 "$HERE/compose.py" "$RAW" "$OUT" decks & }
-fi
-if [[ $ONLY == (|browser) ]]; then session_browser; fi
+reset_state "$SHADERTOY_URL"
+launch --remote-debugging-port=$DEVTOOLS_PORT
+open_windows
+connect_shader
+shoot_show
+shoot_dashboard
+shoot_cue_list
+shoot_waveform
+shoot_browser
 cleanup
-if [[ -z $ONLY ]]; then
-  python3 "$HERE/compose.py" "$RAW" "$OUT" browser
-  wait
-else
-  python3 "$HERE/compose.py" "$RAW" "$OUT"
-fi
+python3 "$HERE/compose.py" "$RAW" "$OUT"
 if [[ -n $SITE ]]; then
   cp "$OUT"/*.png "$SITE/images/"
   log "copied to $SITE/images"
