@@ -5,11 +5,13 @@ usage() {
   cat <<'EOF'
 Usage:
   scripts/release.sh patch|minor|major|VERSION [--dry-run]
+  scripts/release.sh X.Y.Z-bN --notes-file FILE [--dry-run]
 
 Examples:
   scripts/release.sh patch
   scripts/release.sh 1.6.0
   scripts/release.sh minor --dry-run
+  scripts/release.sh 1.7.0-b1 --notes-file build/notes.md
 
 Publishes VJDeck to the vjdeck/app GitHub Releases. Installed copies check
 that repository on launch and update themselves from the VJDeck-VERSION.zip
@@ -29,6 +31,10 @@ Resources/Info.plist, builds Release for Apple silicon and then for Intel, re-si
 ad hoc, packages the zips and DMGs,
 commits "Bump version to vVERSION", tags and pushes it, and creates the release.
 The matching "## [VERSION]" section of CHANGELOG.md becomes the release notes.
+
+A beta (X.Y.Z-bN) ships the same files as a prerelease, with the notes in FILE.
+Its version is only in the built apps: Resources/Info.plist is restored after the
+builds, and the tag goes on the current commit without a version commit.
 EOF
 }
 
@@ -39,6 +45,10 @@ die() {
 
 validate_semver() {
   [[ "$1" =~ ^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$ ]]
+}
+
+validate_beta() {
+  [[ "$1" =~ ^(.+)-b[1-9][0-9]*$ ]] && validate_semver "${BASH_REMATCH[1]}"
 }
 
 # Prints "draft" or "published", then the asset names of part release $1. Fails when it can't be read.
@@ -84,12 +94,16 @@ info_plist="Resources/Info.plist"
 plistbuddy="/usr/libexec/PlistBuddy"
 web_tools_script="scripts/fetch-web-tools.sh"
 
+start_dir="$PWD"
 repo_root="$(git rev-parse --show-toplevel 2>/dev/null)" || die "not inside a git repository"
 cd "$repo_root"
 
 target=""
 dry_run=0
-for arg in "$@"; do
+notes_source=""
+while [[ $# -gt 0 ]]; do
+  arg="$1"
+  shift
   case "$arg" in
     -h|--help)
       usage
@@ -97,6 +111,13 @@ for arg in "$@"; do
       ;;
     --dry-run)
       dry_run=1
+      ;;
+    --notes-file)
+      [[ $# -ge 1 && -n "$1" ]] || die "--notes-file needs a file"
+      # Relative to where the script was started, not to the repository root.
+      notes_source="$1"
+      [[ "$notes_source" == /* ]] || notes_source="$start_dir/$notes_source"
+      shift
       ;;
     major|minor|patch|v[0-9]*|[0-9]*)
       [[ -z "$target" ]] || die "specify only one version target"
@@ -128,13 +149,19 @@ case "$target" in
     ;;
   *)
     version="$target"
-    validate_semver "$version" || die "target version is not x.y.z: $version"
+    validate_semver "$version" || validate_beta "$version" || die "target version is not x.y.z or x.y.z-bN: $version"
     ;;
 esac
-semver_gt "$version" "$current_version" || die "target version $version must be greater than current version $current_version"
+# A beta comes before the version it is named after, so that version must be newer than this one too.
+base_version="${version%-b*}"
+beta=0
+[[ "$version" == "$base_version" ]] || beta=1
+semver_gt "$base_version" "$current_version" || die "target version $version must be greater than current version $current_version"
 
 tag="v$version"
 out_dir="$repo_root/build/release"
+# Its DMGs have the same names as the stable ones.
+[[ "$beta" == 0 ]] || out_dir="$repo_root/build/beta-$version"
 zip="$out_dir/$APP_NAME-$version.zip"
 dmg="$out_dir/$APP_NAME.dmg"
 slim_zip="$out_dir/$APP_NAME-$version-slim.zip"
@@ -150,25 +177,37 @@ deno_version="$(sed -n 's/^DENO_VERSION="\(.*\)"$/\1/p' "$web_tools_script" 2>/d
 deno_sha256="$(sed -n 's/^DENO_BINARY_SHA256="\(.*\)"$/\1/p' "$web_tools_script" 2>/dev/null)" || deno_sha256=""
 [[ -n "$deno_version" && "$deno_sha256" =~ ^[0-9a-f]{64}$ ]] || die "cannot read the pinned Deno from $web_tools_script"
 deno_url="https://github.com/denoland/deno/releases/download/v$deno_version/deno-aarch64-apple-darwin.zip"
-notes="$(awk -v heading="## [$version]" '
-  $0 == heading || index($0, heading " ") == 1 { found = 1; next }
-  found && /^## / { exit }
-  found { print }
-  END { if (!found) exit 1 }
-' CHANGELOG.md)" || die "add a ## [$version] section to CHANGELOG.md before releasing"
-[[ -n "${notes//[[:space:]]/}" ]] || die "CHANGELOG.md [$version] must contain release notes"
+if [[ "$beta" == 1 ]]; then
+  [[ -n "$notes_source" ]] || die "a beta needs its release notes: --notes-file FILE"
+  notes="$(cat "$notes_source")" || die "cannot read the release notes: $notes_source"
+  notes_from="$notes_source"
+else
+  [[ -z "$notes_source" ]] || die "--notes-file is only for betas; $version takes its notes from CHANGELOG.md"
+  notes="$(awk -v heading="## [$version]" '
+    $0 == heading || index($0, heading " ") == 1 { found = 1; next }
+    found && /^## / { exit }
+    found { print }
+    END { if (!found) exit 1 }
+  ' CHANGELOG.md)" || die "add a ## [$version] section to CHANGELOG.md before releasing"
+  notes_from="CHANGELOG.md [$version]"
+fi
+[[ -n "${notes//[[:space:]]/}" ]] || die "$notes_from must contain release notes"
 
 if [[ "$dry_run" == "1" ]]; then
   echo "Current version: $current_version"
   echo "Next version:    $version"
-  echo "Commit message:  Bump version to $tag"
+  if [[ "$beta" == 1 ]]; then
+    echo "Prerelease:      yes, without a version commit"
+  else
+    echo "Commit message:  Bump version to $tag"
+  fi
   echo "Tag:             $tag"
   echo "Release:         https://github.com/$RELEASE_REPO/releases/tag/$tag"
   asset_list=""
   for asset in "${assets[@]}"; do asset_list+="${asset_list:+, }$(basename "$asset")"; done
   echo "Assets:          $asset_list"
   echo "Parts:           Deno from Deno $deno_version's release; others from $PARTS_REPO when changed"
-  echo "Notes:           CHANGELOG.md [$version]"
+  echo "Notes:           $notes_from"
   exit 0
 fi
 
@@ -191,32 +230,52 @@ fi
 
 echo "Releasing $tag..."
 
+# What a beta does differently: only its tag is pushed, and its release is a prerelease.
+release_commit="$(git rev-parse HEAD)"
+push_refs=(main "$tag")
+create_flags=()
+if [[ "$beta" == 1 ]]; then
+  push_refs=("$tag")
+  create_flags=(--prerelease)
+fi
+
 # Keep a recoverable state and print exact commands after any partial publication.
+# release_committed: the version commit exists or, for a beta, everything before the tag is done.
 release_committed=0
+release_done=0
 notes_file="$out_dir/notes-$version.md"
 # Temporary copy of the app that the slim zip is made from; never left behind.
 slim_stage="$out_dir/slim"
 finish_release() {
   local status=$?
+  # Closing a terminal can send HUP twice; the second must not stop this or the commands it runs.
+  trap '' HUP TERM INT
   trap - EXIT
+  # A script stopped by a signal such as SIGTERM can get here with status 0.
+  [[ "$status" != 0 || "$release_done" == 1 ]] || status=1
   rm -rf "$slim_stage" "$parts_dir"
   if [[ "$status" != 0 ]]; then
     if [[ "$release_committed" == 0 ]]; then
-      git restore --source=HEAD --staged --worktree -- "$info_plist"
-      echo 'Release stopped before committing; the version file was restored.' >&2
+      # Git handles signals itself, so a second one can still make it fail. It has passed by the retry.
+      git restore --source=HEAD --staged --worktree -- "$info_plist" 2>/dev/null \
+        || git restore --source=HEAD --staged --worktree -- "$info_plist"
+      echo 'Release stopped before committing or tagging; the version file was restored.' >&2
     else
-      echo 'Release stopped after committing. Finish it with these commands:' >&2
+      echo 'Release stopped while publishing. Finish it with these commands:' >&2
       if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-        printf '  git tag -a %q -m %q\n' "$tag" "VJDeck $tag" >&2
+        printf '  git tag -a %q -m %q %q\n' "$tag" "VJDeck $tag" "$release_commit" >&2
       fi
-      printf '  git push --atomic origin main %q\n' "$tag" >&2
+      printf '  git push --atomic origin%s\n' "$(printf ' %q' "${push_refs[@]}")" >&2
       if gh release view "$tag" -R "$RELEASE_REPO" >/dev/null 2>&1; then
         printf '  gh release upload %q%s -R %q --clobber\n' "$tag" "$(printf ' %q' "${assets[@]}")" "$RELEASE_REPO" >&2
-        printf '  gh release edit %q -R %q --title %q --notes-file %q\n' "$tag" "$RELEASE_REPO" "$tag" "$notes_file" >&2
+        # An interrupted create leaves a draft, which no installed app sees.
+        printf '  gh release edit %q -R %q --title %q --notes-file %q --draft=false%s\n' "$tag" "$RELEASE_REPO" "$tag" "$notes_file" \
+          "${create_flags[*]+ ${create_flags[*]}}" >&2
       else
-        printf '  gh release create %q%s -R %q --title %q --notes-file %q\n' \
-          "$tag" "$(printf ' %q' "${assets[@]}")" "$RELEASE_REPO" "$tag" "$notes_file" >&2
-        echo '  If the release was partially created, use gh release upload --clobber instead.' >&2
+        printf '  gh release create %q%s -R %q --title %q --notes-file %q%s\n' \
+          "$tag" "$(printf ' %q' "${assets[@]}")" "$RELEASE_REPO" "$tag" "$notes_file" \
+          "${create_flags[*]+ ${create_flags[*]}}" >&2
+        echo '  If the release was partially created, use gh release upload --clobber and gh release edit --draft=false instead.' >&2
       fi
     fi
   fi
@@ -227,7 +286,7 @@ mkdir -p "$out_dir"
 printf '%s\n' "$notes" >"$notes_file"
 "$plistbuddy" \
   -c "Set :CFBundleShortVersionString $version" \
-  -c "Set :CFBundleVersion $version" \
+  -c "Set :CFBundleVersion $base_version" \
   "$info_plist"
 
 derived_data="$repo_root/build/DerivedData"
@@ -325,10 +384,17 @@ for part in ${new_parts[@]+"${new_parts[@]}"}; do
 done
 rm -rf "$parts_dir"
 
-git commit --quiet -m "Bump version to $tag" "$info_plist"
+if [[ "$beta" == 1 ]]; then
+  git restore --source=HEAD --staged --worktree -- "$info_plist"
+else
+  git commit --quiet -m "Bump version to $tag" "$info_plist"
+  release_commit="$(git rev-parse HEAD)"
+fi
 release_committed=1
-git tag -a "$tag" -m "VJDeck $tag"
-git push --atomic --quiet origin main "$tag"
+git tag -a "$tag" -m "VJDeck $tag" "$release_commit"
+git push --atomic --quiet origin "${push_refs[@]}"
 
-gh release create "$tag" "${assets[@]}" -R "$RELEASE_REPO" --title "$tag" --notes-file "$notes_file"
+gh release create "$tag" "${assets[@]}" -R "$RELEASE_REPO" --title "$tag" --notes-file "$notes_file" \
+  ${create_flags[@]+"${create_flags[@]}"}
+release_done=1
 echo "Published https://github.com/$RELEASE_REPO/releases/tag/$tag"

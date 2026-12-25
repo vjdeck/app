@@ -15,7 +15,7 @@ macOS 앱 버전은 [`scripts/release.sh`](../scripts/release.sh)로 올립니�
 | `scripts/release.sh major` | `2.0.0` | 큰 변경 |
 | `scripts/release.sh 1.6.2` | `1.6.2` | 버전을 직접 지정 |
 
-버전은 `숫자.숫자.숫자` 형식이어야 하며 현재 버전보다 커야 합니다. 각 숫자에는 불필요한 앞자리 `0`을 붙이지 않습니다. `1.6.0-b1` 같은 사전 릴리스 형식은 지원하지 않습니다. 베타는 [베타 배포](#베타-배포)를 따르세요.
+버전은 `숫자.숫자.숫자` 형식이어야 하며 현재 버전보다 커야 합니다. 각 숫자에는 불필요한 앞자리 `0`을 붙이지 않습니다. 베타는 `1.6.0-b1`처럼 `-b숫자`를 붙입니다. [베타 배포](#베타-배포)를 따르세요.
 
 현재 버전은 저장소 루트에서 확인합니다.
 
@@ -162,9 +162,18 @@ git status --short
 
 ## 베타 배포
 
-베타는 `scripts/release.sh`가 아니라 직접 빌드해 `vjdeck/app`에 prerelease로 올립니다. 베타도 올리기 직전에 [전체 테스트](#전체-테스트)를 통과해야 합니다. Beta 채널의 앱은 prerelease를 포함한 모든 릴리스에서 버전이 가장 높은 것으로 자동 업데이트합니다. Stable 채널의 앱은 prerelease와 접미사가 붙은 버전을 무시합니다.
+베타도 `scripts/release.sh`로 올립니다. 올리기 직전에 [전체 테스트](#전체-테스트)를 통과해야 합니다. 릴리스 노트는 `CHANGELOG.md`가 아니라 따로 쓴 파일에서 가져옵니다. 저장소 안에 둔다면 Git이 무시하는 `build/`에 두세요. 추적되지 않은 파일이 있으면 배포가 멈춥니다.
 
-자동 업데이트가 되려면 다음이 모두 맞아야 합니다. `1.11.0-b5`의 예입니다.
+```bash
+scripts/release.sh 1.11.0-b5 --notes-file build/notes.md --dry-run
+scripts/release.sh 1.11.0-b5 --notes-file build/notes.md
+```
+
+정식 릴리스와 같은 파일을 만들어 `build/beta-1.11.0-b5/`에 두고 `vjdeck/app`에 prerelease로 올립니다. 슬림 ZIP과 부품 목록도 들어가므로, 부품이 그대로면 베타 업데이트도 슬림 ZIP만 받습니다. 버전 커밋은 만들지 않습니다. `Info.plist`는 빌드가 끝나면 원래 버전으로 돌아가고, 태그는 현재 `main` 커밋에 붙습니다.
+
+Beta 채널의 앱은 prerelease를 포함한 모든 릴리스에서 버전이 가장 높은 것으로 자동 업데이트합니다. Stable 채널의 앱은 prerelease와 접미사가 붙은 버전을 무시합니다.
+
+자동 업데이트가 되려면 다음이 모두 맞아야 하며, 스크립트가 맞춰 줍니다. `1.11.0-b5`의 예입니다.
 
 | 항목 | 값 |
 | --- | --- |
@@ -187,6 +196,8 @@ git status --short
 권한이나 변경 이력 검사 실패는 버전을 변경하기 전에 중단됩니다. 빌드나 패키징이 실패하면 스크립트는 `Info.plist`를 원래 상태로 복원합니다. 원인을 해결한 뒤 같은 릴리스 명령을 다시 실행합니다.
 
 ### 버전 커밋 후 실패
+
+베타는 버전 커밋이 없으므로 태그와 릴리스만 마무리합니다. 스크립트가 출력한 명령에는 `main` 푸시가 없고 `--prerelease`가 붙습니다.
 
 로컬 버전 커밋과 생성된 배포 파일을 유지하며, 다음 실행은 이미 올라간 버전이나 태그 때문에 중단될 수 있습니다. 기존 결과물로 배포를 마무리합니다.
 
@@ -215,7 +226,7 @@ gh release create v1.5.5 \
   --notes-file build/release/notes-1.5.5.md
 ```
 
-릴리스는 생성됐지만 파일 업로드가 덜 끝났다면 첨부 파일과 노트를 다시 올립니다. `--clobber`는 해당 릴리스에서 이름이 같은 첨부 파일을 교체합니다.
+릴리스는 생성됐지만 파일 업로드가 덜 끝났다면 첨부 파일과 노트를 다시 올립니다. `--clobber`는 해당 릴리스에서 이름이 같은 첨부 파일을 교체합니다. 업로드가 끊긴 릴리스는 초안으로 남아 앱에서 보이지 않으므로 `--draft=false`로 공개합니다.
 
 ```bash
 gh release upload v1.5.5 \
@@ -224,7 +235,7 @@ gh release upload v1.5.5 \
   build/release/VJDeck-Intel.dmg build/release/VJDeck-1.5.5-x86_64.zip \
   -R vjdeck/app --clobber
 gh release edit v1.5.5 -R vjdeck/app --title v1.5.5 \
-  --notes-file build/release/notes-1.5.5.md
+  --notes-file build/release/notes-1.5.5.md --draft=false
 ```
 
 배포가 완료된 버전은 수정 내용을 더하더라도 같은 번호로 다시 배포하지 않고 새 버전으로 올립니다. 이미 설치한 앱은 같은 버전을 새 업데이트로 판단하지 않습니다.
