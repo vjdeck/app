@@ -23,6 +23,16 @@ final class DeckWaveformStripView: NSView {
     var showsZoomButtons = true {
         didSet { if showsZoomButtons != oldValue { reconcile() } }
     }
+    /// How far the middle is from the strip's own: in the Dual Deck window it is the window's, where
+    /// the deck's number takes room before the strip.
+    var middleOffset: CGFloat = 0 {
+        didSet {
+            guard middleOffset != oldValue else { return }
+            speedPad.middleOffset = middleOffset
+            needsLayout = true
+            reconcile()
+        }
+    }
     /// The nudge rate the strip's own drag holds; 1 when none.
     private(set) var currentRate: Float = 1
     private var scratchStartPosition: Double = 0
@@ -33,7 +43,7 @@ final class DeckWaveformStripView: NSView {
 
     private var metalView: WaveformMetalView?
     private let playheadHost = DeckLayerHostView()
-    private let playheadLayer = CALayer()
+    let playheadLayer = CALayer()
     private(set) lazy var speedPad = DeckWebSpeedPadView(player: player)
     private(set) lazy var mappingOverlay = DeckJogMappingOverlayView(midi: midi)
     private let slowIndicator = DeckWaveformStripView.indicator("◀")
@@ -150,6 +160,9 @@ final class DeckWaveformStripView: NSView {
 
     /// How far across the strip the playhead sits.
     private static var playheadFraction: Double { AppSettings.shared.waveformPlayheadPosition.fraction }
+    /// In points from there. A playhead toward the left has no middle to keep to.
+    private var playheadOffset: CGFloat { AppSettings.shared.waveformPlayheadPosition == .center ? middleOffset : 0 }
+    private var middleX: CGFloat { bounds.width / 2 + middleOffset }
 
     private var hasWaveform: Bool { !(waveform?.isEmpty ?? true) }
     private var isPaused: Bool { player.playbackState != .playing }
@@ -177,7 +190,7 @@ final class DeckWaveformStripView: NSView {
             }
             metalView?.update(waveform: waveform, visibleSeconds: visibleSeconds,
                               colorStyle: AppSettings.shared.waveformColorStyle,
-                              playheadFraction: Self.playheadFraction)
+                              playheadFraction: Self.playheadFraction, playheadOffset: playheadOffset)
         } else if let metalView {
             metalView.removeFromSuperview()
             self.metalView = nil
@@ -206,7 +219,8 @@ final class DeckWaveformStripView: NSView {
         let height = bounds.height
         metalView?.frame = bounds
         playheadHost.frame = bounds
-        playheadLayer.frame = CGRect(x: (width * Self.playheadFraction - 1).rounded(), y: 0, width: 2, height: height)
+        playheadLayer.frame = CGRect(x: (width * Self.playheadFraction + playheadOffset - 1).rounded(), y: 0,
+                                     width: 2, height: height)
         speedPad.frame = bounds
         mappingOverlay.frame = bounds
         hint.frame = bounds
@@ -239,7 +253,7 @@ final class DeckWaveformStripView: NSView {
         if let waveform, !waveform.isEmpty {
             metalView?.update(waveform: waveform, visibleSeconds: visibleSeconds,
                               colorStyle: AppSettings.shared.waveformColorStyle,
-                              playheadFraction: Self.playheadFraction)
+                              playheadFraction: Self.playheadFraction, playheadOffset: playheadOffset)
         }
     }
 
@@ -327,7 +341,7 @@ final class DeckWaveformStripView: NSView {
             player.scratchSeek(toNormalized: max(0, min(1, scratchStartPosition - dragDelta * scratchVisibleFraction)))
         } else {
             // Playing: the half under the pointer nudges.
-            hold(rate: x < width / 2 ? AppSettings.shared.slowRate : AppSettings.shared.fastRate)
+            hold(rate: x < middleX ? AppSettings.shared.slowRate : AppSettings.shared.fastRate)
         }
     }
 
@@ -383,6 +397,10 @@ final class DeckWebSpeedPadView: NSView {
     /// The nudge the strip's own drag is holding, if any.
     var pressedRate: Float? {
         didSet { if pressedRate != oldValue { needsDisplay = true } }
+    }
+    /// As the strip's.
+    var middleOffset: CGFloat = 0 {
+        didSet { if middleOffset != oldValue { needsDisplay = true } }
     }
     private var tintedSymbols: [String: NSImage] = [:]
 
@@ -449,11 +467,13 @@ final class DeckWebSpeedPadView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let width = bounds.width
         let height = bounds.height
-        let zoneWidth = isPlaying ? width / 2 : min(44, width / 3)
+        let edgeWidth = min(44, width / 3)
+        let slowWidth = isPlaying ? width / 2 + middleOffset : edgeWidth
+        let fastWidth = isPlaying ? width - slowWidth : edgeWidth
         let compact = height < 40
-        drawZone(.slow, rect: NSRect(x: 0, y: 0, width: zoneWidth, height: height), compact: compact)
-        drawZone(.fast, rect: NSRect(x: width - zoneWidth, y: 0, width: zoneWidth, height: height), compact: compact)
-        drawReadout(maxWidth: isPlaying ? width * 0.4 : max(0, width - zoneWidth * 2 - 8), compact: compact)
+        drawZone(.slow, rect: NSRect(x: 0, y: 0, width: slowWidth, height: height), compact: compact)
+        drawZone(.fast, rect: NSRect(x: width - fastWidth, y: 0, width: fastWidth, height: height), compact: compact)
+        drawReadout(maxWidth: isPlaying ? width * 0.4 : max(0, width - edgeWidth * 2 - 8), compact: compact)
     }
 
     private func drawZone(_ side: Side, rect: NSRect, compact: Bool) {
@@ -533,7 +553,7 @@ final class DeckWebSpeedPadView: NSView {
         let contentWidth = min(room, max(rateBox.width, hintBox.width))
         let contentHeight = rateBox.height + (compact ? 0 : 2 + hintBox.height)
         let verticalPadding: CGFloat = compact ? 1 : 4
-        let box = NSRect(x: ((bounds.width - contentWidth) / 2 - padding).rounded(),
+        let box = NSRect(x: (bounds.width / 2 + middleOffset - contentWidth / 2 - padding).rounded(),
                          y: ((bounds.height - contentHeight) / 2 - verticalPadding).rounded(),
                          width: contentWidth + padding * 2, height: contentHeight + verticalPadding * 2)
         let path = NSBezierPath(roundedRect: box, xRadius: 5, yRadius: 5)

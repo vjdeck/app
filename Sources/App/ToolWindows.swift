@@ -72,8 +72,36 @@ final class ToolWindow {
             let master = MasterOutputWindowController.shared
             return DualDeckWindowView(master: master.viewModel, masterMIDI: master.midiViewModel,
                                       deckNumbers: 1...AppDelegate.maxDeckWindows, deck: { AppDelegate.deckRoot($0) },
-                                      openDeck: { AppDelegate.openHiddenDeck($0) })
+                                      openDeck: { AppDelegate.openHiddenDeck($0) },
+                                      updater: .shared,
+                                      // Each deck has its own FX button, so here Effects is Master's.
+                                      moreActions: .openMenu { EffectsWindowController.shared.show(for: nil) })
         }, fillSides: { AppDelegate.fillMasterDecks() })
+    }
+}
+
+@MainActor
+extension DeckTitleRowView.Actions {
+    /// What a More menu lists: the Open menu's windows and Settings.
+    static func openMenu(showEffects: @escaping () -> Void) -> Self {
+        func entries(_ section: ToolWindow.MenuSection) -> [DeckTitleRowView.ToolWindowEntry] {
+            ToolWindow.all.filter { $0.section == section }.map { window in
+                .init(title: window.title, symbol: window.symbol, show: { window.controller.showWindow() })
+            }
+        }
+        return Self(
+            showWebBrowserWindow: { WebBrowserWindowController.shared.showWindow() },
+            newDeck: { AppDelegate.openNewDeck() },
+            newMiniDeck: { MiniDeckWindows.openNew() },
+            deckWindows: entries(.decks),
+            showPlaylist: { PlaylistWindowController.shared.showWindow() },
+            showEffects: showEffects,
+            showMasterOutput: { MasterOutputWindowController.shared.showWindow() },
+            showMasterLayers: { LayersWindowController.showWithMasterOutput() },
+            toolWindows: entries(.control),
+            showDashboard: { DashboardWindows.shared.showFront() },
+            showSettings: { SettingsWindowController.shared.showWindow() }
+        )
     }
 }
 

@@ -40,6 +40,7 @@ final class DualDeckWindowView: HeaderMovedWindowView {
     }
 
     private let master: MasterOutputViewModel
+    private let updater: AppUpdater
     /// Master Output's inputs, for the crossfader.
     private let masterMIDI: MIDIViewModel
     /// The open deck with a number.
@@ -57,6 +58,8 @@ final class DualDeckWindowView: HeaderMovedWindowView {
     private static let toolSize = NSSize(width: ToolbarButtonLook.width, height: WindowChrome.headerControlHeight)
     let zoomOutButton = ToolbarControlButton(symbol: "minus", pointSize: 11, weight: .medium, size: toolSize)
     let zoomInButton = ToolbarControlButton(symbol: "plus", pointSize: 11, weight: .medium, size: toolSize)
+    /// The window's one More menu, instead of one per deck.
+    let moreButton = DeckMoreMenuButton(size: toolSize)
     /// The window's one input mapping button: for both decks and the crossfader.
     let mappingButton = ToolbarControlButton(symbol: "link", size: toolSize)
     /// Unfolds the hot cues and the crossfader: one for both decks too.
@@ -83,8 +86,10 @@ final class DualDeckWindowView: HeaderMovedWindowView {
     }
 
     init(master: MasterOutputViewModel, masterMIDI: MIDIViewModel, deckNumbers: ClosedRange<Int>,
-         deck: @escaping (Int) -> (any DualDeckGuest)?, openDeck: @escaping (Int) -> Void) {
+         deck: @escaping (Int) -> (any DualDeckGuest)?, openDeck: @escaping (Int) -> Void,
+         updater: AppUpdater, moreActions: DeckTitleRowView.Actions) {
         self.master = master
+        self.updater = updater
         self.masterMIDI = masterMIDI
         self.deck = deck
         self.deckNumbers = deckNumbers
@@ -103,6 +108,9 @@ final class DualDeckWindowView: HeaderMovedWindowView {
         zoomOutButton.onPress = { [weak self] in self?.zoom(steps: 1) }
         zoomInButton.toolTip = "Zoom both waveforms in"
         zoomInButton.onPress = { [weak self] in self?.zoom(steps: -1) }
+        moreButton.updater = updater
+        moreButton.actions = { moreActions }
+        moreButton.hasEffects = { [weak master] in master?.isFXDisabled != true }
         mappingButton.activeColor = .systemOrange
         mappingButton.toolTip = InputMappingButton.defaultHelp
         mappingButton.onPress = { [weak self] in self?.toggleMapping() }
@@ -111,7 +119,7 @@ final class DualDeckWindowView: HeaderMovedWindowView {
             self.setRowShown(!self.row.isExpanded)
         }
         for view in [resizer, headerBackground, headerHairline, titleLabel, rowButton, zoomOutButton, zoomInButton,
-                     mappingButton, row] {
+                     moreButton, mappingButton, row] {
             addSubview(view)
         }
         row.addSubview(crossfader)
@@ -151,6 +159,7 @@ final class DualDeckWindowView: HeaderMovedWindowView {
         observe(master.$deckA)
         observe(master.$deckB)
         observe(masterMIDI.mappingModeChanges)
+        observe(updater.$availableRelease)
         reconcile()
     }
 
@@ -176,6 +185,7 @@ final class DualDeckWindowView: HeaderMovedWindowView {
     override func reconcile() {
         super.reconcile()
         updateDecks()
+        moreButton.hasUpdate = updater.availableVersion != nil
         // Ended for one of them, by another window's button or a deck closing, it ends for all. It ends
         // with the window too, also when no deck was there to leave.
         if mappingButton.isActive, !isActive || !mappingHandlers.allSatisfy(\.isMappingMode) { endMapping() }
@@ -392,7 +402,7 @@ final class DualDeckWindowView: HeaderMovedWindowView {
                                                 y: midY - size.height / 2 - PlaylistWindowLayout.toolbarTitleRaise,
                                                 width: size.width, height: size.height))
         var x = width - 6
-        for button in [mappingButton, zoomInButton, zoomOutButton, rowButton] {
+        for button in [mappingButton, moreButton, zoomInButton, zoomOutButton, rowButton] {
             x -= button.size.width
             button.setFrame(shape: NSRect(origin: NSPoint(x: x, y: midY - button.size.height / 2), size: button.size))
             x -= ToolbarButtonLook.spacing

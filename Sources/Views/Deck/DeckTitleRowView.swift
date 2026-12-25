@@ -56,6 +56,14 @@ final class DeckTitleRowView: DeckModelView {
         }
     }
 
+    /// Off in the Dual Deck window, which has one for both decks.
+    var showsMoreButton = true {
+        didSet {
+            moreButton.isHidden = !showsMoreButton
+            needsLayout = true
+        }
+    }
+
     let playOnLoadButton: DeckPlayOnLoadButton
     let titleLabel = DeckWindowDragLabel()
     let ejectButton = DeckEjectButton()
@@ -445,10 +453,10 @@ final class DeckMoreMenuButton: ToolbarControlButton {
         didSet { badge.isHidden = !hasUpdate }
     }
 
-    init() {
+    init(size: NSSize = ToolbarControlButton.size) {
         // A vertical "⋮" like the Web Browser's, a point smaller to suit the deck's row. SF Symbols
         // has no vertical ellipsis, so it turns the horizontal one.
-        super.init(symbol: "ellipsis", weight: .bold)
+        super.init(symbol: "ellipsis", weight: .bold, size: size)
         rotatesSymbolQuarterTurn = true
         toolTip = "More"
         wantsLayer = true
