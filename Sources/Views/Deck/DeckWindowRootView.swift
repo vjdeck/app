@@ -86,25 +86,15 @@ final class DeckWindowRootView: DeckModelView {
             controller.sizingOptions = .preferredContentSize
             return controller
         }
-        titleRow.actions = DeckTitleRowView.Actions(
-            toggleURLImport: { [weak self] in self?.importModel.isPresented.toggle() },
-            showWebBrowser: { [weak player] in
-                guard let player else { return }
-                DeckWebBrowser.show(for: player)
-            },
-            showWebBrowserWindow: { WebBrowserWindowController.shared.showWindow() },
-            newDeck: { AppDelegate.openNewDeck() },
-            newMiniDeck: { MiniDeckWindows.openNew() },
-            deckWindows: Self.menuEntries(.decks),
-            showPlaylist: { PlaylistWindowController.shared.showWindow() },
-            showEffects: { [weak player] in EffectsWindowController.shared.show(for: player?.syphonInstanceNumber) },
-            showMasterOutput: { MasterOutputWindowController.shared.showWindow() },
-            showMasterLayers: { LayersWindowController.showWithMasterOutput() },
-            toolWindows: Self.menuEntries(.control),
-            showDashboard: { DashboardWindows.shared.showFront() },
-            showSettings: { SettingsWindowController.shared.showWindow() },
-            closeWindow: { [weak self] in self?.window?.close() }
-        )
+        titleRow.actions = .openMenu { [weak player] in
+            EffectsWindowController.shared.show(for: player?.syphonInstanceNumber)
+        }
+        titleRow.actions.toggleURLImport = { [weak self] in self?.importModel.isPresented.toggle() }
+        titleRow.actions.showWebBrowser = { [weak player] in
+            guard let player else { return }
+            DeckWebBrowser.show(for: player)
+        }
+        titleRow.actions.closeWindow = { [weak self] in self?.window?.close() }
         sceneView.onLayout = { [weak self] in self?.layoutScene() }
         // The tempo the fader shows: the linked browser tab's while its input is active.
         rateFader.onStepTempo = { [weak deck, weak player] doubling in
@@ -140,12 +130,6 @@ final class DeckWindowRootView: DeckModelView {
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    private static func menuEntries(_ section: ToolWindow.MenuSection) -> [DeckTitleRowView.ToolWindowEntry] {
-        ToolWindow.all.filter { $0.section == section }.map { window in
-            .init(title: window.title, symbol: window.symbol, show: { window.controller.showWindow() })
-        }
-    }
 
     /// The waveform a deck shows: the linked browser tab's while its input is active.
     private static func shownWaveform(player: PlayerViewModel,

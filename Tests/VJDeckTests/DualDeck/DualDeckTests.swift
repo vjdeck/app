@@ -82,6 +82,7 @@ final class DualDeckTests: XCTestCase {
     private var decks: [Int: Deck] = [:]
     private var windows: [NSWindow] = []
     private var openedDecks: [Int] = []
+    private var moreActions = DeckTitleRowView.Actions()
 
     override func setUp() async throws {
         try await super.setUp()
@@ -122,7 +123,8 @@ final class DualDeckTests: XCTestCase {
 
     private func makeView() -> DualDeckWindowView {
         DualDeckWindowView(master: master, masterMIDI: masterMIDI, deckNumbers: 1...4, deck: { [weak self] in self?.decks[$0] },
-                           openDeck: { [weak self] in self?.openHiddenDeck($0) })
+                           openDeck: { [weak self] in self?.openHiddenDeck($0) },
+                           updater: .shared, moreActions: moreActions)
     }
 
     /// As `AppDelegate`: nothing but the deck has its window.
@@ -272,6 +274,38 @@ final class DualDeckTests: XCTestCase {
         view.zoomInButton.onPress()
         XCTAssertLessThan(one.visibleSeconds, 4)
         XCTAssertEqual(two.visibleSeconds, one.visibleSeconds)
+    }
+
+    func testACenteredPlayheadIsInTheMiddleOfTheWindow() throws {
+        let settings = AppSettings.shared, saved = settings.waveformPlayheadPosition
+        defer { settings.waveformPlayheadPosition = saved }
+        let view = makeShownView(), deck = try XCTUnwrap(decks[1])
+        let strip = deck.parts.waveformStrip
+        strip.frame.size = deck.parts.scene.frame.size
+        func playheadX() -> CGFloat {
+            strip.needsLayout = true
+            strip.layoutSubtreeIfNeeded()
+            return strip.playheadLayer.frame.midX
+        }
+        let middle = view.bounds.midX - deck.parts.scene.frame.minX
+        settings.waveformPlayheadPosition = .center
+        XCTAssertEqual(playheadX(), middle, accuracy: 0.51)
+        settings.waveformPlayheadPosition = .left
+        let left = playheadX()
+
+        // The halves that nudge meet there too.
+        deck.player.playbackState = .playing
+        defer { deck.player.playbackState = .idle }
+        strip.beginDrag(atX: middle + 2)
+        XCTAssertEqual(strip.currentRate, settings.fastRate)
+        strip.continueDrag(toX: middle - 2)
+        XCTAssertEqual(strip.currentRate, settings.slowRate)
+        strip.finishInteraction()
+
+        view.setActive(false)
+        XCTAssertEqual(playheadX(), left, "Toward the left it is where it was")
+        settings.waveformPlayheadPosition = .center
+        XCTAssertEqual(playheadX(), strip.bounds.midX, accuracy: 0.51, "The strip's own middle in the deck's window")
     }
 
     func testAStillImageHasNoNumbers() async throws {
@@ -501,6 +535,31 @@ final class DualDeckTests: XCTestCase {
         view.mappingButton.performClick(nil)
         XCTAssertFalse(view.mappingButton.isActive)
         XCTAssertEqual([masterMIDI!, one.midi, three.midi].map(\.isMappingMode), [false, false, false])
+    }
+
+    func testOneMoreMenuForTheWindow() throws {
+        var effectsOpened = 0
+        moreActions.showEffects = { effectsOpened += 1 }
+        let view = makeShownView(size: DualDeckLayout.minimumSize)
+        let row = try XCTUnwrap(decks[1]).parts.titleRow
+        row.layoutSubtreeIfNeeded()
+        XCTAssertTrue(row.moreButton.isHidden, "The window has one for both decks")
+        let last = row.webBrowserButton.isHidden ? row.inputButton : row.webBrowserButton
+        XCTAssertEqual(last.frame.maxX, row.bounds.width, accuracy: 6, "The others take its room")
+
+        let buttons = [view.rowButton, view.zoomOutButton, view.zoomInButton, view.moreButton, view.mappingButton]
+        for (button, next) in zip(buttons, buttons.dropFirst()) {
+            XCTAssertLessThan(button.frame.midX, next.frame.midX, "Input mapping stays last")
+        }
+        XCTAssertGreaterThan(view.rowButton.frame.minX, view.popUp(for: .b).frame.maxX)
+        let effects = try XCTUnwrap(view.moreButton.menuForPopUp().items.first { $0.title == "Effects" })
+        _ = (effects.target as? NSObject)?.perform(effects.action)
+        XCTAssertEqual(effectsOpened, 1)
+        master.setFXDisabled(true)
+        XCTAssertFalse(view.moreButton.menuForPopUp().items.contains { $0.title == "Effects" })
+
+        view.setActive(false)
+        XCTAssertFalse(row.moreButton.isHidden, "Back in the deck's own window")
     }
 
     func testMappingEndsForAllAtOnce() throws {

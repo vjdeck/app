@@ -14,14 +14,16 @@ struct DeckParts {
     let controlsRow: DeckControlsRowView
     let rateFader: DeckRateFaderView
 
-    /// Leaves out what the Dual Deck window shows its own way: its own close button, tempo, times,
-    /// zoom and input mapping buttons, and the hot cues of both decks.
+    /// Leaves out what the Dual Deck window shows its own way: its own close button, More
+    /// menu, tempo, times, zoom and input mapping buttons, and the hot cues of both decks.
     func setInDualDeck(_ isInDualDeck: Bool) {
         titleRow.showsCloseButton = !isInDualDeck
+        titleRow.showsMoreButton = !isInDualDeck
         controlsRow.showsHotCueButton = !isInDualDeck
         controlsRow.showsMappingButton = !isInDualDeck
         statusLine.showsTimes = !isInDualDeck
         waveformStrip.showsZoomButtons = !isInDualDeck
+        waveformStrip.middleOffset = isInDualDeck ? -DualDeckLayout.tagWidth / 2 : 0
         rateFader.showsTempoLine = !isInDualDeck
     }
 }
