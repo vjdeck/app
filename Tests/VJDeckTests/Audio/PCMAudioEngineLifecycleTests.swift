@@ -1015,7 +1015,7 @@ final class PCMAudioEngineLifecycleTests: XCTestCase {
     }
 
     /// Playback that starts, or resumes on a new device, fades in from
-    /// silence over its first 256 frames.
+    /// silence within its first 256 frames.
     private func assertFadesInToLoadedSamples(_ samples: [Float], file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertLessThan(samples[0], 0.01, "starts from silence", file: file, line: line)
         XCTAssertEqual(Array(samples[256...]), Self.loadedSamples(samples.count - 256), file: file, line: line)

@@ -236,6 +236,13 @@ final class DeckControlViewTests: XCTestCase {
                        "setting a range updates the help without waiting for the next match")
     }
 
+    func testPlayActsWhenTheButtonGoesDown() {
+        let row = makeRow(makePlayer(), midi: makeMIDI())
+        // Setting the mask returns the one it had.
+        let mask = row.playButton.sendAction(on: [.leftMouseDown])
+        XCTAssertEqual(mask, Int(NSEvent.EventTypeMask.leftMouseDown.rawValue))
+    }
+
     func testCueHoldsWhilePressedAndPicksTheActionInMappingMode() {
         let player = makePlayer()
         let midi = makeMIDI()
