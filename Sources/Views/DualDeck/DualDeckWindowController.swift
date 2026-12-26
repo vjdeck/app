@@ -31,7 +31,10 @@ final class DualDeckWindowController: ToolWindowController, RestorableWindowCont
 
     override func present(at frame: NSRect?, makeKey: Bool) {
         if let window = openWindow {
-            if let frame { move(window, to: frame) }
+            if let frame {
+                move(window, to: frame)
+                content?.showSavedRow()
+            }
             bringForward(window, makeKey: makeKey)
             return
         }
@@ -40,11 +43,12 @@ final class DualDeckWindowController: ToolWindowController, RestorableWindowCont
         place(window, at: frame)
         takesKey = makeKey
         content?.setActive(true)
+        content?.showSavedRow()
         bringForward(window, makeKey: takesKey)
         stateRecorder.setNeedsSave()
     }
 
-    /// Without the unfolded row, as a deck's: the window opens folded.
+    /// Without the unfolded row, as a deck's: the window opens at its folded size, and the row unfolds under it.
     override func savedFrame(of window: NSWindow) -> NSRect {
         DeckWindowGeometry.frameForPersistence(of: window, minimumHeight: (content?.minimumSize ?? DualDeckLayout.minimumSize).height)
     }

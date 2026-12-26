@@ -74,15 +74,23 @@ extension DualDeckLayout {
     }
 }
 
-/// Which view the Dual Deck window has, full or minimal, and how high each was: kept for the next launch.
+/// Which view the Dual Deck window has, full or minimal, how high each was, and whether the full one has
+/// its hot cues and crossfader unfolded: kept for the next launch.
 @MainActor
 enum DualDeckViewMode {
     nonisolated static let minimalKey = "dualDeckIsMinimal"
+    nonisolated static let rowKey = "dualDeckShowsRow"
     nonisolated static let heightKeys = (full: "dualDeckFullHeight", minimal: "dualDeckMinimalHeight")
 
     static var isMinimal: Bool {
         get { UserDefaults.standard.bool(forKey: minimalKey) }
         set { UserDefaults.standard.set(newValue, forKey: minimalKey) }
+    }
+
+    /// As the user left it: the row is folded in the minimal view and while the window is closed.
+    static var showsRow: Bool {
+        get { UserDefaults.standard.bool(forKey: rowKey) }
+        set { UserDefaults.standard.set(newValue, forKey: rowKey) }
     }
 
     /// The window's height when it last had a view.

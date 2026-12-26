@@ -90,7 +90,7 @@ final class DualDeckTests: XCTestCase {
         restoreMaster = MasterOutputViewModelLifecycleTests.isolateMasterOutputState()
         for key in ["masterOutputDeckA", "masterOutputDeckB", WaveformZoom.defaultsKey,
                     DualDeckWindowController.stateKey, DualDeckWindowController.lastFrameKey, DualDeckViewMode.minimalKey,
-                    DualDeckViewMode.heightKeys.full, DualDeckViewMode.heightKeys.minimal] {
+                    DualDeckViewMode.heightKeys.full, DualDeckViewMode.heightKeys.minimal, DualDeckViewMode.rowKey] {
             savedDefaults.append((key, UserDefaults.standard.object(forKey: key)))
             if key.hasPrefix("dualDeck") { UserDefaults.standard.removeObject(forKey: key) }
         }
@@ -464,7 +464,7 @@ final class DualDeckTests: XCTestCase {
         XCTAssertEqual(window.minSize, DualDeckLayout.minimumSize)
     }
 
-    func testTheWindowIsKeptAndOpensFolded() throws {
+    func testTheWindowIsKeptAndItsFrameIsTheFoldedOne() throws {
         let controller = DualDeckWindowController(content: { self.makeView() })
         controller.showWindow()
         let window = try XCTUnwrap(controller.openWindow)
@@ -488,6 +488,66 @@ final class DualDeckTests: XCTestCase {
         XCTAssertEqual(window.minSize, DualDeckLayout.minimumSize)
         view.layoutSubtreeIfNeeded()
         XCTAssertTrue(view.row.isHidden)
+    }
+
+    func testTheUnfoldedRowComesBackWithTheWindow() throws {
+        func open(_ controller: DualDeckWindowController) throws -> (NSWindow, DualDeckWindowView) {
+            controller.showWindow()
+            let window = try XCTUnwrap(controller.openWindow)
+            windows.append(window)
+            return (window, try XCTUnwrap(window.contentView as? DualDeckWindowView))
+        }
+        // Opening keeps a window on the screen, which is 1024 pt wide on CI.
+        let folded = NSRect(x: 12, y: 300, width: 1000, height: 350)
+        let unfolded = NSRect(x: 12, y: 300 - HotCuePresentation.expandedHeight, width: 1000,
+                              height: 350 + HotCuePresentation.expandedHeight)
+        let controller = DualDeckWindowController(content: { self.makeView() })
+        let (window, view) = try open(controller)
+        window.setFrame(folded, display: false)
+        view.rowButton.performClick(nil)
+        XCTAssertTrue(DualDeckViewMode.showsRow)
+        // Ends the animation, which starts on the next turn.
+        nextTurn()
+        view.setRowShown(true, animated: false)
+        XCTAssertEqual(window.frame, unfolded)
+        let videos = try XCTUnwrap(decks[1]).parts.videoOverlay
+        view.layoutSubtreeIfNeeded()
+        let video = videos.frame
+
+        // The minimal view has no row, and gives it back.
+        view.viewButton.performClick(nil)
+        XCTAssertFalse(view.row.isExpanded)
+        view.viewButton.performClick(nil)
+        XCTAssertTrue(view.row.isExpanded)
+        XCTAssertEqual(window.frame, unfolded)
+
+        window.close()
+        XCTAssertFalse(view.row.isExpanded)
+        controller.showWindow()
+        XCTAssertEqual(window.frame, unfolded)
+        controller.saveState()
+        XCTAssertEqual(SavedWindowFrame.load(forKey: DualDeckWindowController.stateKey), folded)
+        window.close()
+
+        // The next launch: laid out right from the start.
+        let next = DualDeckWindowController(content: { self.makeView() })
+        next.restoreWindow(at: folded)
+        let reopened = try XCTUnwrap(next.openWindow)
+        windows.append(reopened)
+        let content = try XCTUnwrap(reopened.contentView as? DualDeckWindowView)
+        content.layoutSubtreeIfNeeded()
+        XCTAssertEqual(reopened.frame, unfolded)
+        XCTAssertTrue(content.rowButton.isExpanded)
+        XCTAssertFalse(content.row.isHidden)
+        XCTAssertEqual(videos.frame, video)
+        XCTAssertEqual(next.layoutFrame, folded)
+
+        // A layout with it folded.
+        next.applyLayout(frame: nil)
+        DualDeckViewMode.showsRow = false
+        next.applyLayout(frame: folded)
+        XCTAssertEqual(reopened.frame, folded)
+        XCTAssertFalse(content.row.isExpanded)
     }
 
     func testEachPlaceBelongsToItsDeck() {
@@ -727,15 +787,16 @@ final class DualDeckTests: XCTestCase {
         let window = try XCTUnwrap(controller.openWindow)
         windows.append(window)
         let view = try XCTUnwrap(window.contentView as? DualDeckWindowView)
-        window.setFrame(NSRect(x: 100, y: 200, width: 1100, height: 350), display: false)
+        // Opening keeps a window on the screen, which is 1024 pt wide on CI.
+        window.setFrame(NSRect(x: 12, y: 200, width: 1000, height: 350), display: false)
         let top = window.frame.maxY
         view.viewButton.performClick(nil)
-        XCTAssertEqual(window.frame, NSRect(x: 100, y: top - DualDeckLayout.minimalDefaultHeight,
-                                            width: 1100, height: DualDeckLayout.minimalDefaultHeight))
+        XCTAssertEqual(window.frame, NSRect(x: 12, y: top - DualDeckLayout.minimalDefaultHeight,
+                                            width: 1000, height: DualDeckLayout.minimalDefaultHeight))
         XCTAssertEqual(window.minSize, DualDeckLayout.minimalMinimumSize)
-        window.setFrame(NSRect(x: 100, y: top - 180, width: 1100, height: 180), display: false)
+        window.setFrame(NSRect(x: 12, y: top - 180, width: 1000, height: 180), display: false)
         view.viewButton.performClick(nil)
-        XCTAssertEqual(window.frame, NSRect(x: 100, y: top - 350, width: 1100, height: 350))
+        XCTAssertEqual(window.frame, NSRect(x: 12, y: top - 350, width: 1000, height: 350))
         XCTAssertEqual(window.minSize, DualDeckLayout.minimumSize)
         view.viewButton.performClick(nil)
         XCTAssertEqual(window.frame.height, 180)
@@ -747,15 +808,15 @@ final class DualDeckTests: XCTestCase {
         next.showWindow()
         let reopened = try XCTUnwrap(next.openWindow)
         windows.append(reopened)
-        XCTAssertEqual(reopened.frame, NSRect(x: 100, y: top - 180, width: 1100, height: 180))
+        XCTAssertEqual(reopened.frame, NSRect(x: 12, y: top - 180, width: 1000, height: 180))
         XCTAssertEqual((reopened.contentView as? DualDeckWindowView)?.isMinimal, true)
 
         // A layout sets the view while the window is closed; the view it had keeps its height.
-        reopened.setFrame(NSRect(x: 100, y: top - 160, width: 1100, height: 160), display: false)
+        reopened.setFrame(NSRect(x: 12, y: top - 160, width: 1000, height: 160), display: false)
         reopened.close()
         XCTAssertEqual(DualDeckViewMode.height(minimal: true), 160)
         DualDeckViewMode.isMinimal = false
-        let full = NSRect(x: 120, y: 220, width: 1180, height: 290)
+        let full = NSRect(x: 16, y: 220, width: 1004, height: 290)
         next.applyLayout(frame: full)
         XCTAssertEqual(reopened.frame, full)
         XCTAssertEqual((reopened.contentView as? DualDeckWindowView)?.isMinimal, false)

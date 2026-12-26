@@ -164,6 +164,48 @@ final class DeckWindowGeometryTests: XCTestCase {
         )
     }
 
+    /// A deck that opens with its hot cues unfolded: before its window has laid out or shown.
+    func testARowUnfoldedInANewWindowIsLaidOutAtOnceAndSavedAsUnfolded() {
+        let window = makeWindow(frame: baseline)
+        let content = ResizerHost()
+        window.contentView = content
+        XCTAssertFalse(DeckWindowGeometry.isHotCueRowExpanded(in: window))
+        content.resizer.setExpanded(true, animated: false)
+        XCTAssertEqual(window.frame, NSRect(x: 80, y: 320 - HotCuePresentation.expandedHeight, width: 578,
+                                            height: 200 + HotCuePresentation.expandedHeight))
+        XCTAssertEqual(content.reveal, HotCuePresentation.expandedHeight)
+        XCTAssertEqual(content.panel, baseline.height - DeckLayout.padding * 2, "The deck above it keeps its size")
+        XCTAssertEqual(DeckWindowGeometry.frameForPersistence(of: window, minimumHeight: minimumHeight), baseline)
+
+        // Closing the last deck quits, which saves it without its content.
+        window.contentView = nil
+        XCTAssertTrue(DeckWindowGeometry.isHotCueRowExpanded(in: window))
+        window.contentView = content
+        content.resizer.setExpanded(false, animated: false)
+        XCTAssertFalse(DeckWindowGeometry.isHotCueRowExpanded(in: window))
+        XCTAssertEqual(window.frame, baseline)
+    }
+
+    private final class ResizerHost: NSView {
+        let resizer = DeckHotCueWindowResizer { _, rowHeight in NSSize(width: 578, height: 132 + rowHeight) }
+        private(set) var reveal: CGFloat = 0
+        private(set) var panel: CGFloat = 0
+
+        init() {
+            super.init(frame: .zero)
+            addSubview(resizer)
+            resizer.onRevealHeightChange = { [weak self] in self?.reveal = $0 }
+            resizer.onPanelHeightChange = { [weak self] in self?.panel = $0 }
+        }
+
+        required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+        override func layout() {
+            super.layout()
+            resizer.frame = bounds
+        }
+    }
+
     private func makeWindow(frame: NSRect) -> GeometryTestWindow {
         let window = GeometryTestWindow(
             contentRect: frame,

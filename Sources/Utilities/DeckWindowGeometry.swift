@@ -4,6 +4,8 @@ import AppKit
 @MainActor
 enum DeckWindowGeometry {
     final class HotCueExpansion: NSObject {
+        /// Whether the row is unfolded, also where the window had no room to grow by it.
+        var isExpanded = false
         var height: CGFloat = 0
         var normalFrame: NSRect?
     }
@@ -17,6 +19,11 @@ enum DeckWindowGeometry {
 
     static func register(_ expansion: HotCueExpansion, for window: NSWindow) {
         expansions.setObject(expansion, forKey: window)
+    }
+
+    /// Whether the window opens with its hot cues unfolded the next time.
+    static func isHotCueRowExpanded(in window: NSWindow) -> Bool {
+        expansions.object(forKey: window)?.isExpanded ?? false
     }
 
     static func frameForPersistence(of window: NSWindow, minimumHeight: CGFloat) -> NSRect {

@@ -6,6 +6,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private static let savedFramesKey = "savedDeckWindowFrames"
     /// The numbers of the decks in `savedFramesKey`.
     private static let savedNumbersKey = "savedDeckNumbers"
+    /// Whether the decks in `savedFramesKey` have their hot cues unfolded. The frames are without them.
+    private static let savedHotCuesShownKey = "savedDeckHotCuesShown"
     static let deckWindowTag = NSUserInterfaceItemIdentifier("VJDeck.deck")
     static let deckMinWidth: CGFloat = 578
     static let deckMinHeight: CGFloat = 132
@@ -219,14 +221,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Every deck window is created here: launch restore, Open > New Deck, the deck toolbar, Dock
     /// reopen and layout presets. `number` asks for a deck number, as a layout preset does; without
     /// it, or when it is taken, the deck takes the lowest free one. `isHidden` is for a deck that goes
-    /// into the Dual Deck window, which shows the deck's own window when the deck leaves.
+    /// into the Dual Deck window, which shows the deck's own window when the deck leaves. `frame` is the
+    /// folded window's: `showsHotCues` unfolds the hot cues under it.
     @discardableResult
-    static func openDeckWindow(frame: NSRect, number: Int? = nil, isHidden: Bool = false) -> NSWindow {
+    static func openDeckWindow(frame: NSRect, number: Int? = nil, showsHotCues: Bool = false,
+                               isHidden: Bool = false) -> NSWindow {
         let window = makeDeckStyleWindow(frame: frame, identifier: deckWindowTag, title: AppUpdater.appName)
         window.standardWindowButton(.zoomButton)?.isHidden = true
         let root = DeckWindowRootView(deck: DeckController(player: number.map { PlayerViewModel(deckNumber: $0) }))
         window.contentView = root
         setFrame(frame, of: window, minimum: deckMinimumSize(for: window))
+        if showsHotCues { root.setHotCuesShown(true, animated: false) }
         if isHidden { root.openHidden(in: window) } else { window.makeKeyAndOrderFront(nil) }
         deckStateRecorder.setNeedsSave()
         return window
@@ -360,7 +365,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Deck State Save/Restore
 
     /// Saves the deck windows at quit and whenever one opens, closes or moves (see `WindowStateRecorder`).
-    private static let deckStateRecorder = WindowStateRecorder(
+    static let deckStateRecorder = WindowStateRecorder(
         matching: { $0.identifier == deckWindowTag },
         save: { saveDecks(atQuit: false) }
     )
@@ -376,26 +381,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UserDefaults.standard.set(frames, forKey: Self.savedFramesKey)
         let numbers = windows.map { ($0.contentView as? DeckWindowRootView)?.player.syphonInstanceNumber ?? 0 }
         UserDefaults.standard.set(numbers, forKey: Self.savedNumbersKey)
+        UserDefaults.standard.set(windows.map(DeckWindowGeometry.isHotCueRowExpanded), forKey: Self.savedHotCuesShownKey)
     }
 
     private func restoreDecks() {
         // Only windows tagged as decks are saved (`deckWindows()`), so a deck with the same
         // frame as Playlist (both filled on one screen) is a deck.
-        let saved = UserDefaults.standard.array(forKey: Self.savedFramesKey) as? [[Double]] ?? []
-        let frames = saved.compactMap { SavedWindowFrame.decode($0) }
-        guard !frames.isEmpty else {
+        let defaults = UserDefaults.standard
+        // Decks take the lowest numbers, but the Dual Deck window comes back with the ones it had.
+        let keepsNumbers = BetaFeature.dualDeck.isEnabled && SavedWindowFrame.load(forKey: DualDeckWindowController.stateKey) != nil
+        let decks = WindowLayout.Deck.saved(
+            frames: defaults.array(forKey: Self.savedFramesKey) as? [[Double]] ?? [],
+            numbers: keepsNumbers ? defaults.array(forKey: Self.savedNumbersKey) as? [Int] ?? [] : [],
+            hotCuesShown: defaults.array(forKey: Self.savedHotCuesShownKey) as? [Bool] ?? []
+        )
+        guard !decks.isEmpty else {
             Self.openDeckWindow(frame: Self.defaultDeckFrame())
             return
         }
-        // Decks take the lowest numbers, but the Dual Deck window comes back with the ones it had.
-        var numbers: [Int] = []
-        if BetaFeature.dualDeck.isEnabled, SavedWindowFrame.load(forKey: DualDeckWindowController.stateKey) != nil {
-            numbers = UserDefaults.standard.array(forKey: Self.savedNumbersKey) as? [Int] ?? []
-        }
-        let hasNumbers = numbers.count == frames.count && saved.count == frames.count
-        Self.openDecks(frames.enumerated().map { index, frame in
-            WindowLayout.Deck(number: hasNumbers && numbers[index] > 0 ? numbers[index] : nil, frame: frame)
-        })
+        Self.openDecks(decks)
     }
 
     /// Opens a deck at each frame, up to `maxDeckWindows`, under its number when it has one; a
@@ -406,7 +410,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if !SavedWindowFrame.isOnScreen(rect) {
                 rect.origin = NSPoint(x: 100 + CGFloat(i) * 30, y: 100)
             }
-            openDeckWindow(frame: rect, number: deck.number)
+            openDeckWindow(frame: rect, number: deck.number, showsHotCues: deck.showsHotCues ?? false)
         }
     }
 
@@ -417,7 +421,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let root = window.contentView as? DeckWindowRootView else { return nil }
                 return WindowLayout.Deck(
                     number: root.deck.player.syphonInstanceNumber,
-                    frame: DeckWindowGeometry.frameForPersistence(of: window, minimumHeight: deckMinHeight)
+                    frame: DeckWindowGeometry.frameForPersistence(of: window, minimumHeight: deckMinHeight),
+                    showsHotCues: DeckWindowGeometry.isHotCueRowExpanded(in: window)
                 )
             }
             .sorted { ($0.number ?? 0) < ($1.number ?? 0) }

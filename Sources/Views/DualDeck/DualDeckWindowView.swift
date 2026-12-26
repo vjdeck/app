@@ -128,6 +128,7 @@ final class DualDeckWindowView: HeaderMovedWindowView {
         rowButton.onPress = { [weak self] in
             guard let self else { return }
             self.setRowShown(!self.row.isExpanded)
+            DualDeckViewMode.showsRow = self.row.isExpanded
         }
         for view in [resizer, headerBackground, headerHairline, titleLabel, rowButton, zoomOutButton, zoomInButton,
                      viewButton, moreButton, mappingButton, row] {
@@ -341,6 +342,7 @@ final class DualDeckWindowView: HeaderMovedWindowView {
             frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
         }
         window.setFrame(frame, display: true)
+        showSavedRow()
     }
 
     /// Lays the window out for one view, but leaves its size as it is.
@@ -378,6 +380,11 @@ final class DualDeckWindowView: HeaderMovedWindowView {
             crossfader.endEditing()
             for side in Side.allCases { guest(on: side)?.midi.setLocalHotCueShiftHeld(false) }
         }
+    }
+
+    /// Unfolds the row in the full view if the user left it so. The window has its folded size.
+    func showSavedRow() {
+        if !isMinimal, DualDeckViewMode.showsRow { setRowShown(true, animated: false) }
     }
 
     // MARK: Input mapping

@@ -5,7 +5,9 @@ import QuartzCore
 /// unfold, keeping the preview and waveform sizes: it reports the row's revealed height and the fixed panel height
 /// to lay the deck out with on every frame of the animation. It sits behind the deck, filling it.
 final class DeckHotCueWindowResizer: NSView {
-    private(set) var isExpanded = false
+    private(set) var isExpanded = false {
+        didSet { expansion.isExpanded = isExpanded }
+    }
     var onRevealHeightChange: ((CGFloat) -> Void)?
     var onPanelHeightChange: ((CGFloat) -> Void)?
     /// The smallest the window gets with the row taking this much of it.
@@ -37,6 +39,11 @@ final class DeckHotCueWindowResizer: NSView {
     /// the animation, which also ends one that is running.
     func setExpanded(_ expanded: Bool, animated: Bool = true) {
         guard expanded != isExpanded || (!animated && isAnimating) else { return }
+        if !animated {
+            // A window just made or placed has not laid out for its size yet, which the row adds to.
+            superview?.layoutSubtreeIfNeeded()
+            refreshPanelHeightIfIdle()
+        }
         isExpanded = expanded
         guard animated else { return applyLayout(animated: false) }
         DispatchQueue.main.async { [weak self] in
