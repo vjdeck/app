@@ -85,6 +85,8 @@ final class DeckControlsRowView: DeckModelView {
         }
         super.init(frame: NSRect(x: 0, y: 0, width: 300, height: Self.height))
 
+        // Play starts when the button goes down, as CUE does, not when it comes up.
+        playButton.sendAction(on: [.leftMouseDown])
         loopButton.setSymbol("repeat", pointSize: 13, weight: .medium)
         resetButton.setSymbol("arrow.counterclockwise", pointSize: 13, weight: .medium)
         resetButton.help = "Reset playback, rotation, and zoom"

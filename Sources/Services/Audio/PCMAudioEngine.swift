@@ -677,9 +677,13 @@ final class PCMAudioEngine {
 
     // MARK: - Render (audio thread)
 
-    /// Jumps, starts, stops, and loop seams crossfade over this many frames
+    /// Jumps, stops, and loop seams crossfade over this many frames
     /// (about 5.8 ms), so no step in the waveform reaches the output.
     fileprivate static let crossfadeFrames = 256
+    /// A start from silence fades in over this many (about 1.5 ms): enough to
+    /// hide the step, short enough to keep the attack of a beat it starts on.
+    /// Divides `crossfadeFrames`.
+    fileprivate static let startFadeFrames = 64
     /// The varispeed path computes its read positions in chunks this long.
     private static let rampChunkFrames = 1024
 
@@ -2177,6 +2181,8 @@ private final class Crossfader {
     private var activeTails = 0
     /// How far the current voice has faded in; `length` at full level.
     private var mainProgress = Crossfader.length
+    /// How far each frame takes it: more than 1 for a start from silence.
+    private var mainStep = 1
 
     init() {
         rendered = .allocate(capacity: 2 * Self.tailCapacity * Self.length)
@@ -2195,9 +2201,12 @@ private final class Crossfader {
         mainProgress = Self.length
     }
 
-    /// The current voice starts from silence.
+    /// The current voice starts from silence, quickly. Over a voice still
+    /// fading out, as when play follows a pause at once, it takes as long as
+    /// that one, so the two never add up to more than full level.
     func fadeIn() {
         mainProgress = 0
+        mainStep = activeTails == 0 ? Self.length / PCMAudioEngine.startFadeFrames : 1
     }
 
     /// The current voice stops at `position` and fades out from there,
@@ -2222,6 +2231,7 @@ private final class Crossfader {
     private func takeSlot(curve: UnsafePointer<Float>) -> Int? {
         let gain = mainProgress < Self.length ? curve[mainProgress] : 1
         mainProgress = 0
+        mainStep = 1
         guard gain > 0 else { return nil }
         var slot = -1
         var quietest = 0
@@ -2248,7 +2258,7 @@ private final class Crossfader {
         while mainProgress < Self.length && i < range.upperBound {
             buffer.left[i] *= curve[mainProgress]
             buffer.right[i] *= curve[mainProgress]
-            mainProgress += 1
+            mainProgress += mainStep
             i += 1
         }
         guard activeTails > 0 else { return }

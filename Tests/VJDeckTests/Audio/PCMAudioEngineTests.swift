@@ -257,6 +257,38 @@ final class PCMAudioEngineTests: XCTestCase {
         XCTAssertEqual(looped.offlinePositionSamples, 0)
     }
 
+    /// A start from silence keeps the attack: full level after 64 frames.
+    func testPlayFromSilenceFadesInQuickly() {
+        for masterTempo in [false, true] {
+            let player = PCMAudioEngine()
+            player.prepareOffline(samples: [Float](repeating: 0.25, count: 100_000))
+            player.setMasterTempo(masterTempo)
+            player.seek(to: 1)
+            player.play()
+            let start = player.renderOffline(frameCount: 256)
+            XCTAssertLessThan(start[0], 0.001)
+            XCTAssertEqual(start[32], 0.125, accuracy: 0.01)
+            XCTAssertEqual(start[64], 0.25, accuracy: 0.001)
+            for i in 1..<256 { XCTAssertLessThan(abs(start[i] - start[i - 1]), 0.01, "no step at frame \(i)") }
+        }
+    }
+
+    /// Play right after a pause, while the old voice still fades out: the
+    /// new one takes as long as it, so they do not add up past full level.
+    func testPlayOverAPausesFadeOutStaysAtFullLevel() {
+        let player = PCMAudioEngine()
+        player.prepareOffline(samples: [Float](repeating: 0.25, count: 100_000))
+        player.setMasterTempo(false)
+        player.play()
+        _ = player.renderOffline(frameCount: 512)
+        player.pause()
+        _ = player.renderOffline(frameCount: 32)
+        player.play()
+        let resumed = player.renderOffline(frameCount: 512)
+        XCTAssertLessThanOrEqual(resumed.max() ?? 1, 0.2501)
+        XCTAssertEqual(resumed[511], 0.25)
+    }
+
     func testNormalPlaybackReverseAndSilentTailRemainUsable() {
         let player = engine(sampleCount: 4_096)
         player.setMasterTempo(false)

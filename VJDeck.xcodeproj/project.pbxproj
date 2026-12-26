@@ -18,7 +18,7 @@
 		014FC8F566F1F72AFF310B25 /* MiniDeckWindows.swift in Sources */ = {isa = PBXBuildFile; fileRef = D69DA940D58EBCDC726CF22C /* MiniDeckWindows.swift */; };
 		016485D372562D15325D4AB7 /* core-blue-silent.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = FB291A78B9E8DEF5949E9536 /* core-blue-silent.mp4 */; };
 		016719C0EA6222478716BA91 /* WebBrowserCommandTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E23DD1D79D50B0459FF37792 /* WebBrowserCommandTests.swift */; };
-		018FA9C50DE7AB5DF74E6F0C /* SignalsmithStretchBridge.mm in Sources */ = {isa = PBXBuildFile; fileRef = CED624138AFE285832A61325 /* SignalsmithStretchBridge.mm */; };
+		018FA9C50DE7AB5DF74E6F0C /* SignalsmithStretchBridge.mm in Sources */ = {isa = PBXBuildFile; fileRef = CED624138AFE285832A61325 /* SignalsmithStretchBridge.mm */; settings = {COMPILER_FLAGS = "-Os"; }; };
 		01C9C70E9295382B20B70F41 /* CueListWindowView+CSV.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06D0A2FC1A6578B9DD9C63B6 /* CueListWindowView+CSV.swift */; };
 		0278A1A129AB5413C682CD74 /* PlaylistItemCell.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F911EDEF53FB611F2AC722D /* PlaylistItemCell.swift */; };
 		02F210EFB5E47317CA502014 /* AudioSyncOrchestrator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 91F4ECA93B5E71CAB93B524F /* AudioSyncOrchestrator.swift */; };
@@ -700,7 +700,7 @@
 		ACFE3AE07DE6308723D63702 /* FXGlitch.swift in Sources */ = {isa = PBXBuildFile; fileRef = DCD301545043038231ABCBC5 /* FXGlitch.swift */; };
 		AD3E85F14A0643B2635911C9 /* WebBrowserMiniPreviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4F8D8CDBA4D6229FAFB7007 /* WebBrowserMiniPreviewView.swift */; };
 		AE081F59969290C7DF7CD6DD /* VideoFrameSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = C36D039049DBA906BCCF1680 /* VideoFrameSource.swift */; };
-		AE1E546438A53190A3A3077F /* SignalsmithStretchBridge.mm in Sources */ = {isa = PBXBuildFile; fileRef = CED624138AFE285832A61325 /* SignalsmithStretchBridge.mm */; };
+		AE1E546438A53190A3A3077F /* SignalsmithStretchBridge.mm in Sources */ = {isa = PBXBuildFile; fileRef = CED624138AFE285832A61325 /* SignalsmithStretchBridge.mm */; settings = {COMPILER_FLAGS = "-Os"; }; };
 		AE7C48279A5C6244A473EDF7 /* WaveformExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 88A4D3D05F7E9D26646165D5 /* WaveformExtractor.swift */; };
 		AE8B520A6FABDDDA9C5441F9 /* WebBrowserView+Bookmarks.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68636F868C2173D547B12653 /* WebBrowserView+Bookmarks.swift */; };
 		AE8BFB6457B2EA75C7211429 /* WebVideoDownloadService.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5CB6C2D2F2A0FD984254BA1 /* WebVideoDownloadService.swift */; };

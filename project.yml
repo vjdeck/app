@@ -34,6 +34,13 @@ targets:
     platform: macOS
     sources:
       - path: Sources
+        excludes:
+          - ThirdParty/signalsmith/SignalsmithStretchBridge.mm
+      # The time stretcher primes inside an audio callback when playback starts. Without optimization,
+      # as in Debug, that takes longer than the callback has and the sound drops out. -Os is what
+      # Release uses anyway.
+      - path: Sources/ThirdParty/signalsmith/SignalsmithStretchBridge.mm
+        compilerFlags: -Os
       - path: Resources
       # FFmpeg comes from a pinned vjdeck/ffmpeg release (scripts/fetch-ffmpeg.sh).
       - path: .ffmpeg/arm64/bin
@@ -419,6 +426,10 @@ targets:
       - path: Sources/ThirdParty/signalsmith
         excludes:
           - "*.txt"
+          - SignalsmithStretchBridge.mm
+      # Optimized in Debug too, as in the app target.
+      - path: Sources/ThirdParty/signalsmith/SignalsmithStretchBridge.mm
+        compilerFlags: -Os
       - path: Sources/WebBrowser/Models
       - path: Sources/WebBrowser/Services
         excludes:

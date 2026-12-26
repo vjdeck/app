@@ -394,6 +394,9 @@ final class MiniDeckTests: XCTestCase {
             XCTAssertLessThan(root.rateBar.frame.maxX, root.effectsButton.frame.minX)
             XCTAssertLessThan(root.effectsButton.frame.maxX, root.mappingButton.frame.minX)
             XCTAssertLessThan(root.restartButton.frame.maxX, root.subviews.first { $0 === root.loopButton }!.frame.minX)
+            // Play acts when the button goes down; setting the mask returns the one it had.
+            XCTAssertEqual(root.playButton.sendAction(on: [.leftMouseDown]),
+                           Int(NSEvent.EventTypeMask.leftMouseDown.rawValue))
             // Smaller mappable buttons than a deck's.
             XCTAssertEqual(root.playButton.shapeRect.size, MiniDeckWindowRootView.buttonSize)
             XCTAssertEqual(root.restartButton.shapeRect.size, MiniDeckWindowRootView.buttonSize)

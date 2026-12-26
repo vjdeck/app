@@ -78,6 +78,8 @@ final class MiniDeckWindowRootView: DeckModelView {
             return controller
         }
 
+        // Play starts when the button goes down, not when it comes up.
+        playButton.sendAction(on: [.leftMouseDown])
         restartButton.setSymbol("backward.end.fill", pointSize: 10, weight: .medium)
         loopButton.toolTip = "Loop"
         loopButton.onPress = { [weak player] in
