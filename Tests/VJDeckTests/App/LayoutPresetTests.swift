@@ -162,6 +162,8 @@ final class LayoutPresetTests: XCTestCase {
             layout[keyPath: window.frame] = NSRect(x: i, y: 10, width: 300, height: 200)
             json[window.key] = [[i, 10], [300, 200]]
         }
+        layout.isDualDeckMinimal = true
+        json["isDualDeckMinimal"] = true
         let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(layout))
         XCTAssertEqual(encoded as? NSDictionary, json as NSDictionary)
         let data = try JSONSerialization.data(withJSONObject: json)

@@ -23,8 +23,20 @@ struct DeckParts {
         controlsRow.showsMappingButton = !isInDualDeck
         statusLine.showsTimes = !isInDualDeck
         waveformStrip.showsZoomButtons = !isInDualDeck
+        waveformStrip.onChangeZoom = nil
+        waveformStrip.onSpeedPadChange = {}
         waveformStrip.middleOffset = isInDualDeck ? -DualDeckLayout.tagWidth / 2 : 0
         rateFader.showsTempoLine = !isInDualDeck
+        if !isInDualDeck { setMinimal(false) }
+    }
+
+    /// Leaves out what the Dual Deck window's minimal view has no room for.
+    func setMinimal(_ isMinimal: Bool) {
+        videoOverlay.isThumbnail = isMinimal
+        titleRow.showsTitleOnly = isMinimal
+        controlsRow.isMinimal = isMinimal
+        statusLine.isHidden = isMinimal
+        rateFader.isHidden = isMinimal
     }
 }
 

@@ -22,6 +22,8 @@ final class DeckRateFaderView: DeckModelView {
     private var beatGrid: BeatGrid?
     /// The tempo at the deck's rate, which the Dual Deck window shows by itself; empty without beats.
     @Published private(set) var shownBPM = ""
+    /// The rate, for the Dual Deck window's minimal view, which has no rate fader.
+    @Published private(set) var shownPercent = ""
     /// Which steps the shown tempo has left; nil while it takes none.
     @Published private(set) var shownTempoSteps: TempoSteps?
     /// Off in the Dual Deck window, which has the tempo and its buttons in a place of their own.
@@ -159,12 +161,17 @@ final class DeckRateFaderView: DeckModelView {
         (player.basePlaybackRate - DeckPlaybackRate.defaultRate) * 100
     }
 
+    private static func isDefault(_ percent: Float) -> Bool { abs(percent) < 0.05 }
+    var isAtDefaultRate: Bool { Self.isDefault(pitchPercent) }
+
     override func reconcile() {
         super.reconcile()
         let isMappingMode = midi.isMappingMode
         let percent = pitchPercent
-        setPercentText(String(format: "%+.1f%%", percent))
-        percentLabel.textColor = abs(percent) < 0.05 ? .white.withAlphaComponent(0.7) : .systemOrange
+        let percentText = String(format: "%+.1f%%", percent)
+        setPercentText(percentText)
+        if shownPercent != percentText { shownPercent = percentText }
+        percentLabel.textColor = Self.isDefault(percent) ? .white.withAlphaComponent(0.7) : .systemOrange
         shownTrackBPM = trackBPM
         let bpm = bpmText(tempo: player.sustainedTempo)
         setText(bpm, of: bpmLabel, fontSize: Self.bpmFontSize, weight: .bold)

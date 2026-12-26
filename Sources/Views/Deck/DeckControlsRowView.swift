@@ -30,6 +30,14 @@ final class DeckControlsRowView: DeckModelView {
             needsLayout = true
         }
     }
+    /// On in the Dual Deck window's minimal view: only the buttons that can be mapped, side by side.
+    var isMinimal = false {
+        didSet { if isMinimal != oldValue { reconcile() } }
+    }
+    /// Leaves loop and Auto Sync out of the minimal row too.
+    var isMinimalNarrow = false {
+        didSet { if isMinimalNarrow != oldValue { reconcile() } }
+    }
     var onToggleHotCues: () -> Void = {}
     /// Opens the Effects window on this deck's tab; the deck sets it.
     var onShowEffects: () -> Void = {}
@@ -154,18 +162,21 @@ final class DeckControlsRowView: DeckModelView {
         cueButton.acceptsPresses = !isStill
         cueButton.isActive = player.isCueHeld
         cueButton.refresh()
-        loopButton.isHidden = isPDF
+        let isNarrow = isMinimal && isMinimalNarrow
+        loopButton.isHidden = isPDF || isNarrow
+        syncButton.isHidden = isNarrow
         loopButton.isEnabled = !isStill
         loopButton.contentTintColor = player.isLooping ? .systemCyan : .white.withAlphaComponent(0.5)
 
         hotCueButton.isExpanded = isHotCueExpanded
-        effectsButton.isHidden = player.isFXDisabled
+        effectsButton.isHidden = isMinimal || player.isFXDisabled
         effectsButton.isActive = player.hasActiveFX
         effectsButton.setText("FX", font: .systemFont(ofSize: 11, weight: .bold),
                               color: player.hasActiveFX ? .systemCyan : .white.withAlphaComponent(ToolbarButtonLook.iconAlpha))
         let locked = player.isMediaLoadLocked
         lockButton.setSymbol(locked ? "lock.fill" : "lock.open", pointSize: 13, weight: .regular)
         lockButton.isActive = locked
+        lockButton.isHidden = isMinimal
         lockButton.refresh()
         lockButton.toolTip = locked ? "Media changes are locked during playback" : "Lock media changes during playback"
 
@@ -190,6 +201,25 @@ final class DeckControlsRowView: DeckModelView {
             : [button, button, 36, button, 18]
         if !isStillImage && !isPDF { leading.remove(at: 1) }
         return leading.reduce(0, +) + spacing * CGFloat(leading.count) + spacing * 2 + trailingWidth
+    }
+
+    /// The minimal row's width with a video, loop and Auto Sync shown.
+    static let minimalWidth = RoundedControlButton.defaultSize.width * 3 + cueWidth + spacing * 3
+    private static let cueWidth: CGFloat = 36
+
+    /// The minimal row's width with what it shows now.
+    var minimalWidth: CGFloat {
+        let button = RoundedControlButton.defaultSize.width
+        var widths = [button]
+        if player.isStillImage { widths.append(button) }
+        if player.isPDF {
+            widths += [22, Self.pageLabelWidth(pageCount: player.pdfPageCount), 22]
+        } else {
+            widths.append(Self.cueWidth)
+            if !isMinimalNarrow { widths.append(button) }
+        }
+        if !isMinimalNarrow { widths.append(button) }
+        return widths.reduce(0, +) + Self.spacing * CGFloat(widths.count - 1)
     }
 
     /// The page label's width for a PDF of `pageCount` pages: its widest "n/n", at least 36, so
@@ -234,13 +264,15 @@ final class DeckControlsRowView: DeckModelView {
             x += pageWidth + Self.spacing
             place(nextPageButton, width: 22, height: 22)
         }
-        place(cueButton, width: 36)
+        place(cueButton, width: Self.cueWidth)
         place(loopButton, width: size.width)
         place(hotCueButton, width: 18)
 
         // A spacer at least 4 points wide, with the row's spacing either side, comes first.
         let toolbarButtons = [effectsButton, lockButton, mappingButton].filter { !$0.isHidden }
-        x = max(x + Self.spacing * 2, bounds.width - Self.trailingWidth(toolbarButtons: toolbarButtons.count))
+        if !isMinimal {
+            x = max(x + Self.spacing * 2, bounds.width - Self.trailingWidth(toolbarButtons: toolbarButtons.count))
+        }
         place(syncButton, width: size.width)
         let toolbar = ToolbarControlButton.size.width
         for (index, button) in toolbarButtons.enumerated() {

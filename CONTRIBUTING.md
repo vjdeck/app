@@ -160,7 +160,8 @@ A layout leaves out, on purpose:
   the Timecode runs and where it is, Auto Sync, and which display Master Output fills;
 - libraries that every layout shares: playlists, FastFind's folder and search options, hot cues and beat
   grids of files, and the Web Browser's tabs, bookmarks, history and settings;
-- what belongs to this Mac: cache and memory limits, updates, and which hints were shown.
+- what belongs to this Mac: cache and memory limits, updates, and which hints were shown;
+- the height the Dual Deck window last had in the view it is not in (its frame and its view are kept).
 
 If something new belongs on this list rather than in the layouts, add it here with the change.
 

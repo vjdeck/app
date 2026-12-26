@@ -2,7 +2,7 @@ import AppKit
 
 /// The content of a window that its header moves, as a title bar would (`WindowHeaderDrag`): the
 /// header's free space drags the window, and a double-click there runs the system's title-bar
-/// action. Controls take their own clicks.
+/// action. Controls take their own clicks, and one that is off takes them for nothing.
 class HeaderMovedWindowView: DeckModelView {
     private var headerDrag = WindowHeaderDrag()
 
@@ -36,6 +36,9 @@ class HeaderMovedWindowView: DeckModelView {
             headerDrag.cancel()
             return super.mouseDown(with: event)
         }
+        // AppKit hands on the clicks of a control that is off.
+        let point = superview?.convert(event.locationInWindow, from: nil) ?? event.locationInWindow
+        if let control = hitTest(point) as? NSControl, !control.isEnabled { return headerDrag.cancel() }
         headerDrag.mouseDown(with: event, in: window)
     }
 
