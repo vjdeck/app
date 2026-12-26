@@ -728,8 +728,9 @@ final class DashboardWindowTests: DashboardTestCase {
         titles += MappingSurface.all.filter { $0.isAvailable && $0.category != nil && $0.id != 5 }.map { String(localized: $0.title) }
         XCTAssertEqual(menu.items.map(\.title), titles)
         let deck = try XCTUnwrap(menu.items[0].submenu)
-        XCTAssertEqual(deck.items.first { $0.title == "Hot Cues" }?.submenu?.items.count, 8)
-        for gone in ["Hot Cue Shift", "Open File", "Jog Wheel", "Jog Ring"] { XCTAssertNil(deck.item(withTitle: gone), gone) }
+        XCTAssertEqual(deck.item(withTitle: "Hot Cues")?.submenu?.items.map(\.title),
+                       (MIDIAction.hotCueActions + [.hotCueShift]).map(\.rawValue))
+        for gone in ["Open File", "Jog Wheel", "Jog Ring"] { XCTAssertNil(deck.item(withTitle: gone), gone) }
         XCTAssertEqual(deck.items.suffix(2).map(\.title), ["Effects", "Load Preset"])
         XCTAssertNil(menu.items[1].submenu?.item(withTitle: "Load Preset"), "a closed deck has no chain")
 

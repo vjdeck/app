@@ -285,11 +285,14 @@ final class MIDIViewModel: ObservableObject {
     }
 
     /// Does what a mapped press does, for a button of another window. `time`: when its input arrived.
-    /// Cue, Slow and Fast begin with the first press and end with the last release, of the mapped
-    /// inputs and those buttons together.
+    /// Cue, Slow, Fast and Hot Cue Shift begin with the first press and end with the last release, of
+    /// the mapped inputs and those buttons together.
     func perform(_ action: MIDIAction, from button: UUID, at time: CFTimeInterval?) {
         let wasAlreadyHeld = hasActiveInput(for: action)
-        if action.isHeldAction { outsideHolds[action, default: []].insert(button) }
+        if action.isHeldAction {
+            outsideHolds[action, default: []].insert(button)
+            updateHotCueShiftState()
+        }
         guard !action.isHeldAction || !wasAlreadyHeld else { return }
         let before = currentInputTime
         currentInputTime = time
@@ -1463,8 +1466,9 @@ final class MIDIViewModel: ObservableObject {
         for address in oscAddresses {
             activeOSCInputs.removeValue(forKey: address)
         }
+        let outside = outsideHolds.removeValue(forKey: .hotCueShift) ?? []
         updateHotCueShiftState()
-        guard !inputs.isEmpty || !keyboardKeys.isEmpty || !oscAddresses.isEmpty else { return }
+        guard !inputs.isEmpty || !keyboardKeys.isEmpty || !oscAddresses.isEmpty || !outside.isEmpty else { return }
         for input in inputs {
             sendReleaseFeedback(for: input)
         }

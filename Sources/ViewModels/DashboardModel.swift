@@ -58,7 +58,7 @@ final class DashboardModel {
         var sources: Set<Source>
         /// What a Hold button's press took, whatever the button links to by the release.
         var held: [DashboardTarget] = []
-        /// What goes on until the release in either mode: Cue, Slow and Fast.
+        /// What goes on until the release in either mode: Cue, Slow, Fast and Hot Cue Shift.
         var going: [DashboardTarget] = []
     }
     /// The buttons that are down.
@@ -194,9 +194,7 @@ final class DashboardModel {
         } else {
             toggle(control, at: time)
         }
-        for link in control.links where link.target.isPress && !link.target.isPreset && !going.contains(link.target) {
-            reach.press(link.target, from: id, at: time)
-        }
+        for target in presses(of: control) where !going.contains(target) { reach.press(target, from: id, at: time) }
         valueChanges.send()
     }
 
@@ -222,6 +220,13 @@ final class DashboardModel {
         for link in control.links where link.target.isPreset { reach.press(link.target, from: control.id) }
     }
 
+    /// What a press does besides values and presets. Hot Cue Shift comes first, whenever it was linked:
+    /// it is for the hot cues on the same button too.
+    private func presses(of control: DashboardControl) -> [DashboardTarget] {
+        let targets = control.links.map(\.target).filter { $0.isPress && !$0.isPreset }
+        return targets.filter(\.isHotCueShift) + targets.filter { !$0.isHotCueShift }
+    }
+
     /// Turns what has a value on or off, all of it the same way, and loads the presets.
     private func toggle(_ control: DashboardControl, at time: CFTimeInterval?) {
         let links = control.links.filter { !$0.target.isPress }
@@ -236,10 +241,9 @@ final class DashboardModel {
         guard let control = profile.control(id), control.kind == .button, pressed[id] == nil else { return }
         let time = midi.currentInputTime
         toggle(control, at: time)
-        for link in control.links where link.target.isPress && !link.target.isPreset {
-            reach.press(link.target, from: id, at: time)
-            if link.target.isHeld { reach.release(link.target, from: id) }
-        }
+        let presses = presses(of: control)
+        for target in presses { reach.press(target, from: id, at: time) }
+        for target in presses where target.isHeld { reach.release(target, from: id) }
         valueChanges.send()
     }
 

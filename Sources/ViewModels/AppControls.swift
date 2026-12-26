@@ -30,8 +30,8 @@ final class AppControls {
         let target: AppControlTarget
         let button: UUID
     }
-    /// The presses of Cue, Slow and Fast that go on, with the window that each went to: it gets the
-    /// release too, closed or not.
+    /// The presses of Cue, Slow, Fast and Hot Cue Shift that go on, with the window that each went to:
+    /// it gets the release too, closed or not.
     private var presses: [Press: MIDIViewModel] = [:]
 
     /// Call once the handler's callbacks are set. It counts for as long as it has them.
@@ -84,7 +84,7 @@ final class AppControls {
         handler.perform(target.action, from: button, at: time)
     }
 
-    /// Ends the button's part in a Cue, Slow or Fast.
+    /// Ends the button's part in a Cue, Slow, Fast or Hot Cue Shift.
     func release(_ target: AppControlTarget, from button: UUID) {
         presses.removeValue(forKey: Press(target: target, button: button))?.endPress(target.action, from: button)
     }

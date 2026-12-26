@@ -133,6 +133,7 @@ final class DeckController: ObservableObject {
             player.$browserVideoSeekable.map { _ in () }.eraseToAnyPublisher(),
             player.$syphonInputActive.map { _ in () }.eraseToAnyPublisher(),
             player.$cuePlayLocked.map { _ in () }.eraseToAnyPublisher(),
+            midi.$isHotCueShiftHeld.map { _ in () }.eraseToAnyPublisher(),
             player.webSound.$syncAudioURL.map { _ in () }.eraseToAnyPublisher(),
             sync.$referenceAudio.map { _ in () }.eraseToAnyPublisher(),
         ]
@@ -266,6 +267,7 @@ final class DeckController: ObservableObject {
         case .loopToggle: return player.isStillImage ? nil : player.isLooping ? 1 : 0
         case .muteToggle: return player.isStillImage ? nil : player.isMuted ? 1 : 0
         case .autoSync: return DeckAutoSync.canToggle(player: player, sync: sync) ? (sync.isActive ? 1 : 0) : nil
+        case .hotCueShift: return midi.isHotCueShiftHeld ? 1 : 0
         case .nudgeSlow: return player.activeNudgeRate.map { $0 < 1 } == true ? 1 : 0
         case .nudgeFast: return player.activeNudgeRate.map { $0 > 1 } == true ? 1 : 0
         default: return nil
