@@ -225,7 +225,8 @@ final class DashboardStripView: NSView, NSTextFieldDelegate {
     private func addAppControls(of surface: Int, for control: DashboardControl, to menu: NSMenu) {
         let hotCues = NSMenu()
         for target in AppControlTarget.all(on: surface) where control.kind.canLink(.app(target)) {
-            addItem(target.action.rawValue, .app(target), for: control, to: target.action.hotCueIndex == nil ? menu : hotCues)
+            let isHotCue = target.action.hotCueIndex != nil || target.action == .hotCueShift
+            addItem(target.action.rawValue, .app(target), for: control, to: isHotCue ? hotCues : menu)
         }
         Self.add(hotCues, titled: "Hot Cues", to: menu)
     }

@@ -32,15 +32,15 @@ extension MIDIAction {
         case press
     }
 
-    /// What it is to a Dashboard control. Nil for jog wheels, for Hot Cue Shift, which is held for
-    /// another button, and for Open File, whose panel would take the release.
+    /// What it is to a Dashboard control. Nil for jog wheels, and for Open File, whose panel would
+    /// take the release.
     var linkKind: LinkKind? {
         switch self {
         case .volume, .playbackRate, .layerOpacity, .masterCrossfade, .masterOpacity:
             return .fader
         case .playPause, .loopToggle, .muteToggle, .autoSync, .layerVisible, .masterToggle, .cueArmed:
             return .onOff
-        case .cue, .nudgeSlow, .nudgeFast:
+        case .cue, .nudgeSlow, .nudgeFast, .hotCueShift:
             return .held
         case .hotCue1, .hotCue2, .hotCue3, .hotCue4, .hotCue5, .hotCue6, .hotCue7, .hotCue8,
              .stop, .playbackRateReset, .seekBackward, .seekForward, .restart,
@@ -48,7 +48,7 @@ extension MIDIAction {
              .masterCrossfadeA, .masterCrossfadeB,
              .clockTap, .clockHalf, .clockDouble, .clockDown, .clockUp, .clockResync, .clockQuantize, .cueGo:
             return .press
-        case .jogWheel, .jogRing, .hotCueShift, .openFile:
+        case .jogWheel, .jogRing, .openFile:
             return nil
         }
     }
@@ -93,6 +93,12 @@ enum DashboardTarget: Hashable, Sendable {
     /// Goes on for as long as the button is down.
     var isHeld: Bool {
         if case .app(let target) = self { return target.action.linkKind == .held }
+        return false
+    }
+
+    /// Held, it changes what the deck's hot cues do.
+    var isHotCueShift: Bool {
+        if case .app(let target) = self { return target.action == .hotCueShift }
         return false
     }
 

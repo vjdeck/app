@@ -73,8 +73,8 @@ final class DashboardAppControlTests: DashboardTestCase {
         }
         for deck in 1...4 {
             XCTAssertEqual(titles(deck, .knob), ["Volume", "Rate Fader"])
-            XCTAssertEqual(titles(deck, .button).count, MIDIAction.Category.transport.actions.count - 4,
-                           "all but the jog wheels, Hot Cue Shift and Open File")
+            XCTAssertEqual(titles(deck, .button).count, MIDIAction.Category.transport.actions.count - 3,
+                           "all but the jog wheels and Open File")
         }
         XCTAssertEqual(titles(101, .fader), ["Rate Fader", "Volume", "Layer Opacity"])
         XCTAssertEqual(titles(MIDIMappingStore.masterDeck, .knob), ["Crossfade", "Opacity"])
@@ -472,6 +472,98 @@ final class DashboardAppControlTests: DashboardTestCase {
         model.release(single, from: .pointer)
         XCTAssertEqual(one.log.count, count)
         one.midi.toggleMappingMode()
+    }
+
+    /// A deck with four hot cues, 1–4, and its own controller.
+    private func openDeckWithHotCues() async throws -> DeckController {
+        let deck = DeckController(midi: MIDIViewModel(deck: 1, liveInputsEnabled: false))
+        deck.start()
+        cleanups.append { deck.stop() }
+        app.add(deck.midi)
+        // A copy: hot cues are saved by the file's path.
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let video = url.deletingLastPathComponent().appendingPathComponent("hot-cues.mp4")
+        try FileManager.default.copyItem(at: TestPaths.fixture("core-red-silent.mp4"), to: video)
+        XCTAssertTrue(deck.player.loadVideo(url: video, displayTitle: "Red"))
+        let deadline = Date().addingTimeInterval(5)
+        while !deck.player.isVideoLoaded, Date() < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        for index in 0..<4 { deck.player.triggerHotCue(at: index) }
+        XCTAssertEqual(setHotCues(of: deck), [0, 1, 2, 3])
+        return deck
+    }
+
+    private func setHotCues(of deck: DeckController) -> [Int] {
+        deck.player.hotCues.indices.filter { deck.player.hotCues[$0] != nil }
+    }
+
+    /// Hot Cue Shift clears the hot cues that are pressed while it is down, in either mode, and shows
+    /// on the deck.
+    func testShiftClearsHotCuesWhileItIsHeld() async throws {
+        let deck = try await openDeckWithHotCues(), surface = deck.player.syphonInstanceNumber
+        let shift = add(.button, [link(surface, .hotCueShift)]), one = add(.button, [link(surface, .hotCue1)])
+        for (index, mode) in [FXSwitchMode.toggle, .hold].enumerated() {
+            model.setMode(mode, of: shift)
+            model.press(shift, from: .pointer)
+            XCTAssertTrue(deck.midi.isHotCueShiftHeld)
+            XCTAssertTrue(model.isOn(try control(shift)))
+            tap(one)
+            XCTAssertNil(deck.player.hotCues[0])
+            // By the deck's own mapping too.
+            deck.midi.onAction?(MIDIAction.hotCueActions[index + 1])
+            XCTAssertNil(deck.player.hotCues[index + 1])
+            model.release(shift, from: .pointer)
+            XCTAssertFalse(deck.midi.isHotCueShiftHeld)
+            XCTAssertFalse(model.isOn(try control(shift)))
+            tap(one)
+            XCTAssertNotNil(deck.player.hotCues[0], "without it a press sets the empty one")
+        }
+        // Held at the deck, it shows here.
+        var changes = 0
+        let subscription = model.valueChanges.sink { changes += 1 }
+        defer { subscription.cancel() }
+        deck.midi.setLocalHotCueShiftHeld(true)
+        XCTAssertGreaterThan(changes, 0)
+        XCTAssertTrue(model.isOn(try control(shift)))
+        // The last one up ends it.
+        model.press(shift, from: .pointer)
+        deck.midi.setLocalHotCueShiftHeld(false)
+        XCTAssertTrue(deck.midi.isHotCueShiftHeld)
+        model.release(shift, from: .pointer)
+        XCTAssertFalse(deck.midi.isHotCueShiftHeld)
+    }
+
+    /// Hot Cue Shift on a hot cue's button makes it one that clears, linked before the hot cue or after it.
+    func testShiftOnAHotCuesButtonClearsIt() async throws {
+        let deck = try await openDeckWithHotCues(), surface = deck.player.syphonInstanceNumber
+        tap(add(.button, [link(surface, .hotCue1), link(surface, .hotCueShift)]))
+        XCTAssertEqual(setHotCues(of: deck), [1, 2, 3])
+        tap(add(.button, [link(surface, .hotCueShift), link(surface, .hotCue2)]))
+        XCTAssertEqual(setHotCues(of: deck), [2, 3])
+        // OSC that sends no release.
+        let button = add(.button, [link(surface, .hotCue3), link(surface, .hotCueShift)])
+        midi.onDashboard?(try control(button).mappingTarget, .tap, .osc)
+        XCTAssertEqual(setHotCues(of: deck), [3])
+        XCTAssertFalse(deck.midi.isHotCueShiftHeld)
+    }
+
+    /// As with the mapped inputs, it does not outlast a change of the deck's mappings or mapping mode.
+    func testShiftEndsWithTheDecksMappings() throws {
+        let deck = open(1)
+        let shift = add(.button, [link(1, .hotCueShift)])
+        let changes: [() -> Void] = [
+            { deck.midi.store.mappings = [:] },
+            { deck.midi.toggleMappingMode() },
+            { deck.midi.toggleMappingMode() },
+        ]
+        for change in changes {
+            deck.log = []
+            model.press(shift, from: .pointer)
+            XCTAssertTrue(deck.midi.isHotCueShiftHeld)
+            change()
+            XCTAssertFalse(deck.midi.isHotCueShiftHeld)
+            model.release(shift, from: .pointer)
+            XCTAssertEqual(deck.log, ["Hot Cue Shift", "Hot Cue Shift up"])
+        }
     }
 
     func testAPressDoesItEachTime() throws {
