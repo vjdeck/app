@@ -64,6 +64,19 @@ final class DeckTitleRowView: DeckModelView {
         }
     }
 
+    /// On in the Dual Deck window's minimal view: only the title, a little smaller. It has the whole
+    /// row, and shows in full under the pointer when it does not fit.
+    var showsTitleOnly = false {
+        didSet {
+            guard showsTitleOnly != oldValue else { return }
+            for button in [playOnLoadButton, ejectButton, inputButton] { button.isHidden = showsTitleOnly }
+            webBrowserButton.isHidden = showsTitleOnly || !WebBrowserFeature.isEnabled
+            titleLabel.font = .systemFont(ofSize: showsTitleOnly ? 11 : 12, weight: .medium)
+            titleLabel.allowsExpansionToolTips = showsTitleOnly
+            needsLayout = true
+        }
+    }
+
     let playOnLoadButton: DeckPlayOnLoadButton
     let titleLabel = DeckWindowDragLabel()
     let ejectButton = DeckEjectButton()
@@ -155,6 +168,11 @@ final class DeckTitleRowView: DeckModelView {
     override func layout() {
         super.layout()
         let height = bounds.height
+        guard !showsTitleOnly else {
+            let size = titleLabel.textSize
+            return placeLabel(titleLabel, textRect: NSRect(x: 0, y: (height - size.height) / 2,
+                                                           width: min(size.width, bounds.width), height: size.height))
+        }
         var x = bounds.width
         func placeTrailing(_ view: NSView, size: NSSize) {
             x -= size.width

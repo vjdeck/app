@@ -36,6 +36,7 @@ final class DualDeckWindowController: ToolWindowController, RestorableWindowCont
             return
         }
         let window = loadWindow()
+        content?.setMinimal(DualDeckViewMode.isMinimal)
         place(window, at: frame)
         takesKey = makeKey
         content?.setActive(true)
@@ -45,7 +46,7 @@ final class DualDeckWindowController: ToolWindowController, RestorableWindowCont
 
     /// Without the unfolded row, as a deck's: the window opens folded.
     override func savedFrame(of window: NSWindow) -> NSRect {
-        DeckWindowGeometry.frameForPersistence(of: window, minimumHeight: DualDeckLayout.minimumSize.height)
+        DeckWindowGeometry.frameForPersistence(of: window, minimumHeight: (content?.minimumSize ?? DualDeckLayout.minimumSize).height)
     }
     var layoutFrame: NSRect? { openWindow.map(savedFrame) }
 
@@ -56,9 +57,10 @@ final class DualDeckWindowController: ToolWindowController, RestorableWindowCont
     }
 
     override func makeWindow() -> NSWindow {
-        let window = WindowChrome.makeToolWindow(title: Self.windowTitle, contentSize: DualDeckLayout.defaultSize)
-        window.minSize = DualDeckLayout.minimumSize
         let content = makeContent()
+        var size = DualDeckLayout.defaultSize
+        if DualDeckViewMode.isMinimal { size.height = DualDeckLayout.minimalDefaultHeight }
+        let window = WindowChrome.makeToolWindow(title: Self.windowTitle, contentSize: size)
         content.onDecksChange = { [weak self] arrived, left in
             for deck in left { self?.show(deck) }
             for deck in arrived { self?.hide(deck) }
@@ -115,6 +117,10 @@ final class DualDeckWindowController: ToolWindowController, RestorableWindowCont
     }
 
     override func windowWillClose(_ notification: Notification) {
+        // A layout may open it again in the other view.
+        if let window, let content {
+            DualDeckViewMode.keep(height: savedFrame(of: window).height, minimal: content.isMinimal)
+        }
         super.windowWillClose(notification)
         // Quitting closes the decks too: their windows must not flash up.
         guard !AppTermination.hasBegun else { return }

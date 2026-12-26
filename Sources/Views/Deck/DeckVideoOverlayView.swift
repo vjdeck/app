@@ -33,6 +33,11 @@ final class DeckVideoOverlayView: DeckModelView {
 
     /// A mini deck's: no number in the corner, as its title row shows it, and smaller buttons.
     let isCompact: Bool
+    /// On in the Dual Deck window's minimal view, where the video is no larger than a thumbnail: over it
+    /// are only the number and, under the pointer or while muted, a small mute button.
+    var isThumbnail = false {
+        didSet { if isThumbnail != oldValue { reconcile() } }
+    }
     private(set) var isHovering = false
     private var hoverArea: NSTrackingArea?
     private var faderShown = false
@@ -117,16 +122,16 @@ final class DeckVideoOverlayView: DeckModelView {
 
         #if DEBUG
         let debugText = player.debugFrameSourceText
-        debugBadge.isHidden = !XcodeDebugMode.isEnabled || debugText.isEmpty
+        debugBadge.isHidden = isThumbnail || !XcodeDebugMode.isEnabled || debugText.isEmpty
         debugBadge.text = debugText
         #endif
         let rate = player.currentRate
-        rateBadge.isHidden = !(player.hasPlayableTimeline && abs(rate - 1.0) > 0.0001)
+        rateBadge.isHidden = isThumbnail || !(player.hasPlayableTimeline && abs(rate - 1.0) > 0.0001)
         rateBadge.text = String(format: "x%.2f", rate)
         // The video plays before its sound is there.
-        loadingBadge.isHidden = player.audioProcessing != .processing || (player.isVideoLoaded && !player.mediaHasSound)
+        loadingBadge.isHidden = isThumbnail || player.audioProcessing != .processing || (player.isVideoLoaded && !player.mediaHasSound)
         loadingBadge.text = player.isVideoLoaded ? "Loading sound" : "Loading"
-        readyBadge.isHidden = player.audioProcessing != .ready
+        readyBadge.isHidden = isThumbnail || player.audioProcessing != .ready
 
         let muted = player.isMuted
         muteButton.isActive = muted
@@ -145,10 +150,11 @@ final class DeckVideoOverlayView: DeckModelView {
         let isStill = player.isStillImage
         let mapping = midi.isMappingMode
         let popover = isOutputPopoverShown
-        let fader = !isStill && (isHovering || mapping)
-        let controls = !isStill && (isHovering || mapping || player.isMuted || hasCustomOutput || popover)
+        let fader = !isStill && !isThumbnail && (isHovering || mapping)
+        let controls = !isStill && (isHovering || mapping || player.isMuted
+            || !isThumbnail && (hasCustomOutput || popover))
         // A web page plays through the system output, not the Deck's.
-        let output = !isStill && !player.browserInputActive && (isHovering || mapping || hasCustomOutput || popover)
+        let output = !isStill && !isThumbnail && !player.browserInputActive && (isHovering || mapping || hasCustomOutput || popover)
         guard fader != faderShown || controls != controlsShown || output != outputShown else { return }
         let outputChanged = output != outputShown
         let rowWasShown = controlsShown
@@ -274,8 +280,9 @@ final class DeckVideoOverlayView: DeckModelView {
     /// Views in `sliding` animate there; a view still fading out stays where it is.
     private func layoutAudioControls(sliding: Set<ObjectIdentifier> = []) {
         let faderHeight = min(bounds.height * (isCompact ? 0.45 : 0.55), 100)
-        let rowHeight: CGFloat = isCompact ? 20 : 26
-        let muteWidth: CGFloat = isCompact ? 26 : 32
+        let isSmall = isCompact || isThumbnail
+        let rowHeight: CGFloat = isSmall ? 20 : 26
+        let muteWidth: CGFloat = isSmall ? 26 : 32
         let outputWidth = isCompact ? DeckAudioOutputButton.compactWidth : DeckAudioOutputButton.size.width
         let stackHeight = faderShown ? faderHeight + (controlsShown ? 4 + rowHeight : 0)
                                      : (controlsShown ? rowHeight : 0)

@@ -5,6 +5,8 @@ import Combine
 /// of a DJ program. Its deck pickers and crossfader are Master Output's own, so the two windows
 /// always agree. A deck shown here is not shown in its own window: its views move over
 /// (`DualDeckGuest`), and go back when another deck takes its place or the window closes.
+///
+/// Its minimal view (`isMinimal`) is a thin strip: the waveforms, and all there is room for in the header.
 final class DualDeckWindowView: HeaderMovedWindowView {
     nonisolated static let title = "Dual Deck"
 
@@ -17,6 +19,8 @@ final class DualDeckWindowView: HeaderMovedWindowView {
         let tag = NSView()
         let tagLabel = DeckPassiveLabel(font: .monospacedSystemFont(ofSize: 12, weight: .heavy), color: .black)
         let nameLabel: DeckPassiveLabel
+        /// In the minimal view, where the tag is the deck picker.
+        let tagArrows = NSImageView()
         let popUp = NSPopUpButton()
         /// Where the waveform and the video would be, while no deck is there.
         let emptyStrip = NSView()
@@ -31,6 +35,8 @@ final class DualDeckWindowView: HeaderMovedWindowView {
         var numbers: DualDeckNumbersView?
         var hotCues: DeckHotCueRowView?
         var stillImage: AnyCancellable?
+        /// What the minimal view's row makes room for.
+        var rowContent: AnyCancellable?
         var mappingMode: AnyCancellable?
 
         init(name: String, color: NSColor) {
@@ -58,6 +64,9 @@ final class DualDeckWindowView: HeaderMovedWindowView {
     private static let toolSize = NSSize(width: ToolbarButtonLook.width, height: WindowChrome.headerControlHeight)
     let zoomOutButton = ToolbarControlButton(symbol: "minus", pointSize: 11, weight: .medium, size: toolSize)
     let zoomInButton = ToolbarControlButton(symbol: "plus", pointSize: 11, weight: .medium, size: toolSize)
+    /// Changes between the full and the minimal view.
+    let viewButton = ToolbarControlButton(symbol: nil, size: toolSize)
+    private(set) var isMinimal = false
     /// The window's one More menu, instead of one per deck.
     let moreButton = DeckMoreMenuButton(size: toolSize)
     /// The window's one input mapping button: for both decks and the crossfader.
@@ -70,8 +79,9 @@ final class DualDeckWindowView: HeaderMovedWindowView {
     let crossfader: MasterFaderView
     /// The hot cues and the crossfader, folded away until `rowButton` shows them.
     let row = DualDeckRowView()
-    private let resizer = DeckHotCueWindowResizer { _, rowHeight in
-        NSSize(width: DualDeckLayout.minimumSize.width, height: DualDeckLayout.minimumSize.height + rowHeight)
+    private let resizer = DeckHotCueWindowResizer { window, rowHeight in
+        let size = (window.contentView as? DualDeckWindowView)?.minimumSize ?? DualDeckLayout.minimumSize
+        return NSSize(width: size.width, height: size.height + rowHeight)
     }
     private let presentation = HotCuePresentation()
     /// Held by the resizer while the row unfolds.
@@ -108,6 +118,7 @@ final class DualDeckWindowView: HeaderMovedWindowView {
         zoomOutButton.onPress = { [weak self] in self?.zoom(steps: 1) }
         zoomInButton.toolTip = "Zoom both waveforms in"
         zoomInButton.onPress = { [weak self] in self?.zoom(steps: -1) }
+        viewButton.onPress = { [weak self] in self?.changeView() }
         moreButton.updater = updater
         moreButton.actions = { moreActions }
         moreButton.hasEffects = { [weak master] in master?.isFXDisabled != true }
@@ -119,7 +130,7 @@ final class DualDeckWindowView: HeaderMovedWindowView {
             self.setRowShown(!self.row.isExpanded)
         }
         for view in [resizer, headerBackground, headerHairline, titleLabel, rowButton, zoomOutButton, zoomInButton,
-                     moreButton, mappingButton, row] {
+                     viewButton, moreButton, mappingButton, row] {
             addSubview(view)
         }
         row.addSubview(crossfader)
@@ -145,6 +156,11 @@ final class DualDeckWindowView: HeaderMovedWindowView {
             }
             place.tag.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMinXMaxYCorner]
             place.tag.addSubview(place.tagLabel)
+            place.tagArrows.image = NSImage(systemSymbolName: "chevron.up.chevron.down", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 8, weight: .bold))
+            place.tagArrows.contentTintColor = .black
+            place.tagArrows.isHidden = true
+            place.tag.addSubview(place.tagArrows)
             place.popUp.refusesFirstResponder = true
             place.popUp.autoenablesItems = false
             place.popUp.toolTip = "The deck on this side, which is Master Output's \(place.nameLabel.stringValue)"
@@ -160,7 +176,7 @@ final class DualDeckWindowView: HeaderMovedWindowView {
         observe(master.$deckB)
         observe(masterMIDI.mappingModeChanges)
         observe(updater.$availableRelease)
-        reconcile()
+        setMinimal(false)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -198,12 +214,14 @@ final class DualDeckWindowView: HeaderMovedWindowView {
             for item in place.popUp.itemArray { item.isEnabled = item.tag != other }
             place.tagLabel.stringValue = place.guest == nil ? place.nameLabel.stringValue : number.map(String.init) ?? ""
             for view in [place.emptyStrip, place.emptyVideo, place.emptyLabel] { view.isHidden = place.guest != nil }
+            let picker = isMinimal ? "at the left" : "above"
             place.emptyLabel.stringValue = if let number, side == .b, number == master.deckA {
-                "Deck \(number) is on A. Choose another deck for B above."
+                "Deck \(number) is on A. Choose another deck for B \(picker)."
             } else {
-                "No deck. Choose one for \(place.nameLabel.stringValue) above."
+                "No deck. Choose one for \(place.nameLabel.stringValue) \(picker)."
             }
         }
+        updateZoomButtons()
         needsLayout = true
     }
 
@@ -236,12 +254,17 @@ final class DualDeckWindowView: HeaderMovedWindowView {
         let place = place(side)
         place.guest = guest
         guest.lendParts(to: self)
+        guest.parts.setMinimal(isMinimal)
         // One zoom for both, so equal tempos have equally spaced beats.
         if let other = self.guest(on: side == .a ? .b : .a) {
             guest.parts.waveformStrip.show(seconds: other.parts.waveformStrip.visibleSeconds)
         }
         let numbers = DualDeckNumbersView(player: guest.player, rateFader: guest.parts.rateFader, isMirrored: side == .b)
         let hotCues = DeckHotCueRowView(player: guest.player, midi: guest.midi)
+        numbers.isMinimal = isMinimal
+        numbers.onTimesWidthChange = { [weak self] in
+            if self?.isMinimal == true { self?.needsLayout = true }
+        }
         // Only SHIFT before the pads: their colors say what they are.
         hotCues.labelWidth = DeckHotCueShiftButton.size.width
         addSubview(numbers, positioned: .below, relativeTo: guest.parts.controlsRow)
@@ -250,6 +273,9 @@ final class DualDeckWindowView: HeaderMovedWindowView {
         place.hotCues = hotCues
         // A still image has no timeline to show numbers of.
         place.stillImage = guest.player.$isStillImage.removeDuplicates().sink { [weak numbers] in numbers?.isHidden = $0 }
+        place.rowContent = guest.player.$isStillImage.combineLatest(guest.player.$isPDF, guest.player.$pdfPageCount)
+            .removeDuplicates { $0 == $1 }
+            .sink { [weak self] _ in self?.setNeedsReconcile() }
         place.mappingMode = guest.midi.mappingModeChanges.sink { [weak self] _ in self?.setNeedsReconcile() }
     }
 
@@ -258,6 +284,7 @@ final class DualDeckWindowView: HeaderMovedWindowView {
         guard let guest = place.guest else { return }
         place.guest = nil
         place.stillImage = nil
+        place.rowContent = nil
         place.mappingMode = nil
         place.numbers?.removeFromSuperview()
         place.numbers = nil
@@ -279,6 +306,62 @@ final class DualDeckWindowView: HeaderMovedWindowView {
 
     private func zoom(steps: Int) {
         for side in Side.allCases { place(side).guest?.parts.waveformStrip.changeZoom(steps: steps) }
+    }
+
+    /// The minimal view has them on the first waveform there is, as a deck window does. A web video
+    /// without one has its speed controls there.
+    private func updateZoomButtons() {
+        let guests = Side.allCases.compactMap { guest(on: $0) }
+        let first = guests.first { !$0.player.isStillImage && !$0.parts.waveformStrip.showsWebSpeedPad }
+        for guest in guests {
+            let strip = guest.parts.waveformStrip
+            strip.showsZoomButtons = isMinimal && guest === first
+            strip.onChangeZoom = { [weak self] in self?.zoom(steps: $0) }
+            strip.onSpeedPadChange = { [weak self] in self?.updateZoomButtons() }
+        }
+    }
+
+    // MARK: Full and minimal view
+
+    var minimumSize: NSSize { isMinimal ? DualDeckLayout.minimalMinimumSize : DualDeckLayout.minimumSize }
+
+    /// Shows the other view, at the height the window last had with it: the top edge stays.
+    private func changeView() {
+        guard let window else { return }
+        setRowShown(false, animated: false)
+        DualDeckViewMode.keep(height: window.frame.height, minimal: isMinimal)
+        setMinimal(!isMinimal)
+        DualDeckViewMode.isMinimal = isMinimal
+        let usual = isMinimal ? DualDeckLayout.minimalDefaultHeight : DualDeckLayout.defaultSize.height
+        var frame = window.frame
+        frame.size.height = max(minimumSize.height, DualDeckViewMode.height(minimal: isMinimal) ?? usual)
+        frame.origin.y = window.frame.maxY - frame.height
+        if let visible = window.screen?.visibleFrame {
+            frame.size.height = min(frame.height, max(minimumSize.height, visible.height))
+            frame.origin.y = min(max(frame.minY, visible.minY), visible.maxY - frame.height)
+        }
+        window.setFrame(frame, display: true)
+    }
+
+    /// Lays the window out for one view, but leaves its size as it is.
+    func setMinimal(_ minimal: Bool) {
+        isMinimal = minimal
+        if minimal { setRowShown(false, animated: false) }
+        for view in [titleLabel, headerHairline, rowButton, zoomOutButton, zoomInButton] { view.isHidden = minimal }
+        viewButton.isActive = minimal
+        viewButton.setSymbol(minimal ? "rectangle.expand.vertical" : "rectangle.compress.vertical", pointSize: 13, weight: .regular)
+        viewButton.toolTip = minimal ? "Show everything" : "Show a thin strip: the waveforms and the main controls"
+        for side in Side.allCases {
+            let place = place(side)
+            place.nameLabel.isHidden = minimal
+            place.tagArrows.isHidden = !minimal
+            // Over the tag it only takes the clicks.
+            place.popUp.alphaValue = minimal ? 0 : 1
+            place.numbers?.isMinimal = minimal
+            place.guest?.parts.setMinimal(minimal)
+        }
+        window?.minSize = minimumSize
+        reconcile()
     }
 
     // MARK: Hot cues and crossfader
@@ -326,7 +409,9 @@ final class DualDeckWindowView: HeaderMovedWindowView {
     /// Each waveform is its deck's; under them, each half of the window.
     func side(at point: NSPoint) -> Side {
         let layout = currentLayout()
-        if point.y < layout.a.rateFader.minY - DualDeckLayout.padding / 2 {
+        let isOverWaveforms = isMinimal ? point.y > DualDeckLayout.minimalHeaderHeight
+            : point.y < layout.a.rateFader.minY - DualDeckLayout.padding / 2
+        if isOverWaveforms {
             return point.y < layout.b.strip.minY ? .a : .b
         }
         return point.x < bounds.midX ? .a : .b
@@ -368,6 +453,10 @@ final class DualDeckWindowView: HeaderMovedWindowView {
 
     // MARK: Layout
 
+    override func isInHeader(_ point: NSPoint) -> Bool {
+        isMinimal ? point.y < DualDeckLayout.minimalHeaderHeight : super.isInHeader(point)
+    }
+
     override var headerDecorations: [NSView] { [titleLabel, headerBackground, headerHairline] }
 
     private func currentLayout() -> DualDeckLayout {
@@ -377,12 +466,20 @@ final class DualDeckWindowView: HeaderMovedWindowView {
         } else {
             bounds.height - presentation.revealHeight
         }
-        return DualDeckLayout(size: NSSize(width: bounds.width, height: height), scale: window?.backingScaleFactor ?? 2)
+        let size = NSSize(width: bounds.width, height: height), scale = window?.backingScaleFactor ?? 2
+        guard isMinimal else { return DualDeckLayout(size: size, scale: scale) }
+        func controlsWidth(_ side: Side) -> CGFloat {
+            guest(on: side)?.parts.controlsRow.minimalWidth ?? DeckControlsRowView.minimalWidth
+        }
+        return DualDeckLayout(minimalSize: size, controls: (controlsWidth(.a), controlsWidth(.b)), scale: scale)
     }
 
     override func layout() {
         super.layout()
         layoutHeader()
+        for side in Side.allCases {
+            guest(on: side)?.parts.controlsRow.isMinimalNarrow = DualDeckLayout.isMinimalNarrow(width: bounds.width)
+        }
         let layout = currentLayout()
         for side in Side.allCases { layoutSide(place(side), in: side == .a ? layout.a : layout.b, isDropTarget: side == dropSide) }
         layoutRow(in: layout)
@@ -394,25 +491,39 @@ final class DualDeckWindowView: HeaderMovedWindowView {
 
     private func layoutHeader() {
         let width = bounds.width
-        headerBackground.frame = NSRect(x: 0, y: 0, width: width, height: WindowChrome.headerHeight + 1)
+        let height = isMinimal ? DualDeckLayout.minimalHeaderHeight : WindowChrome.headerHeight
+        headerBackground.frame = NSRect(x: 0, y: 0, width: width, height: isMinimal ? height : height + 1)
         headerHairline.frame = NSRect(x: 0, y: WindowChrome.headerHeight, width: width, height: 1)
-        let midY = WindowChrome.headerHeight / 2
+        let midY = height / 2
+        layoutTrafficLights(midY: isMinimal ? midY : nil)
         let size = titleLabel.textSize
         placeLabel(titleLabel, textRect: NSRect(x: WindowChrome.trafficLightInset,
                                                 y: midY - size.height / 2 - PlaylistWindowLayout.toolbarTitleRaise,
                                                 width: size.width, height: size.height))
         var x = width - 6
-        for button in [mappingButton, moreButton, zoomInButton, zoomOutButton, rowButton] {
+        for button in [mappingButton, moreButton, viewButton, zoomInButton, zoomOutButton, rowButton] where !button.isHidden {
             x -= button.size.width
             button.setFrame(shape: NSRect(origin: NSPoint(x: x, y: midY - button.size.height / 2), size: button.size))
             x -= ToolbarButtonLook.spacing
         }
-        layoutPickers(midX: width / 2, midY: midY)
+        if !isMinimal { layoutPickers(midX: width / 2, midY: midY) }
+    }
+
+    /// Close and minimize: in the middle of the minimal view's higher header, or where the title bar has them.
+    /// AppKit leaves them there until it lays the title bar out again, for a new title or appearance, which
+    /// this window does not get while it is open.
+    private func layoutTrafficLights(midY: CGFloat?) {
+        for type in [NSWindow.ButtonType.closeButton, .miniaturizeButton] {
+            guard let button = window?.standardWindowButton(type), let titleBar = button.superview else { continue }
+            let middle = midY.map { titleBar.isFlipped ? $0 : titleBar.bounds.height - $0 } ?? titleBar.bounds.midY
+            let y = middle - button.frame.height / 2
+            if button.frame.minY != y { button.setFrameOrigin(NSPoint(x: button.frame.minX, y: y)) }
+        }
     }
 
     private func layoutSide(_ place: Place, in layout: DualDeckLayout.Side, isDropTarget: Bool) {
         place.tag.frame = layout.tag
-        place.tag.placeLabel(place.tagLabel, centeredIn: place.tag.bounds)
+        layoutTag(place)
         place.emptyStrip.frame = layout.strip
         place.emptyVideo.frame = layout.video
         placeLabel(place.emptyLabel, centeredIn: layout.strip)
@@ -421,12 +532,15 @@ final class DualDeckWindowView: HeaderMovedWindowView {
             parts.scene.frame = layout.strip
             parts.videoOverlay.frame = layout.video
             parts.titleRow.frame = layout.titleRow
+            if isMinimal, let numbers = place.numbers, !numbers.isHidden {
+                parts.titleRow.frame.size.width = max(0, layout.titleRow.width - numbers.timesWidth - DualDeckLayout.minimalTimesGap)
+            }
             parts.overviewBar.frame = layout.overviewBar
             parts.statusLine.frame = layout.status
             parts.controlsRow.frame = layout.controlsRow
             parts.rateFader.frame = layout.rateFader
         }
-        for (outline, rect) in zip(place.dropOutlines, [layout.tag.union(layout.strip), layout.titleRow.union(layout.controlsRow).union(layout.video)]) {
+        for (outline, rect) in zip(place.dropOutlines, [layout.tag.union(layout.strip), layout.controlsRow.union(layout.titleRow).union(layout.overviewBar).union(layout.video)]) {
             if isDropTarget {
                 outline.setColors(fill: place.color.withAlphaComponent(0.08), border: place.color, lineWidth: 2)
                 outline.frame = rect
@@ -435,6 +549,19 @@ final class DualDeckWindowView: HeaderMovedWindowView {
                 outline.removeFromSuperview()
             }
         }
+    }
+
+    /// The deck's number, with the picker's arrows under it in the minimal view.
+    private func layoutTag(_ place: Place) {
+        let bounds = place.tag.bounds
+        guard isMinimal else { return place.tag.placeLabel(place.tagLabel, centeredIn: bounds) }
+        place.popUp.frame = place.tag.frame
+        let label = place.tagLabel.textSize, arrows = place.tagArrows.fittingSize
+        // The title bar's side is up in this view, but not in the tag.
+        let bottom = bounds.midY - (label.height + arrows.height) / 2
+        place.tagArrows.frame = NSRect(x: bounds.midX - arrows.width / 2, y: bottom, width: arrows.width, height: arrows.height)
+        place.tag.placeLabel(place.tagLabel, textRect: NSRect(x: bounds.midX - label.width / 2, y: bottom + arrows.height,
+                                                              width: label.width, height: label.height))
     }
 
     /// A and its deck, B's deck and B, in the middle of the title bar.

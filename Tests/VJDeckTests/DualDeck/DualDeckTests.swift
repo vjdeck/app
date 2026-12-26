@@ -89,8 +89,10 @@ final class DualDeckTests: XCTestCase {
         _ = NSApplication.shared
         restoreMaster = MasterOutputViewModelLifecycleTests.isolateMasterOutputState()
         for key in ["masterOutputDeckA", "masterOutputDeckB", WaveformZoom.defaultsKey,
-                    DualDeckWindowController.stateKey, DualDeckWindowController.lastFrameKey] {
+                    DualDeckWindowController.stateKey, DualDeckWindowController.lastFrameKey, DualDeckViewMode.minimalKey,
+                    DualDeckViewMode.heightKeys.full, DualDeckViewMode.heightKeys.minimal] {
             savedDefaults.append((key, UserDefaults.standard.object(forKey: key)))
+            if key.hasPrefix("dualDeck") { UserDefaults.standard.removeObject(forKey: key) }
         }
         for number in 1...3 { decks[number] = Deck(number: number) }
         PlaylistViewModel.shared.activeDecks = decks.mapValues(\.player)
@@ -495,6 +497,289 @@ final class DualDeckTests: XCTestCase {
         XCTAssertEqual(view.side(at: NSPoint(x: layout.b.strip.minX + 1, y: layout.b.strip.midY)), .b)
         XCTAssertEqual(view.side(at: NSPoint(x: layout.a.video.midX, y: layout.a.video.midY)), .a)
         XCTAssertEqual(view.side(at: NSPoint(x: layout.b.titleRow.midX, y: layout.b.titleRow.midY)), .b)
+    }
+
+    // MARK: Minimal view
+
+    func testInTheMinimalViewNothingOverlapsAndTheDecksMirrorEachOther() {
+        for size in [DualDeckLayout.minimalMinimumSize, NSSize(width: 1090, height: 138), NSSize(width: 1180, height: 138),
+                     NSSize(width: 1900, height: 400)] {
+            let isNarrow = DualDeckLayout.isMinimalNarrow(width: size.width)
+            let controls = DeckControlsRowView.minimalWidth - (isNarrow ? 72 : 0)
+            let layout = DualDeckLayout(minimalSize: size, controls: (controls, controls), scale: 2)
+            let header = NSRect(x: 0, y: 0, width: size.width, height: DualDeckLayout.minimalHeaderHeight)
+            for (side, isB) in [(layout.a, false), (layout.b, true)] {
+                let row = [side.controlsRow, side.overviewBar, side.video]
+                for rect in row + [side.titleRow, side.numbers] { XCTAssertTrue(header.contains(rect), "\(size): \(rect)") }
+                let order = isB ? row.reversed() : row
+                for (rect, next) in zip(order, order.dropFirst()) {
+                    XCTAssertGreaterThanOrEqual(next.minX - rect.maxX, DualDeckLayout.spacing - 0.5, "\(size)")
+                }
+                XCTAssertGreaterThan(side.overviewBar.width, 140, "\(size)")
+                XCTAssertGreaterThanOrEqual(side.overviewBar.minY - side.titleRow.maxY, DeckOverviewBarView.marksOverhang)
+                XCTAssertGreaterThanOrEqual(side.strip.minY, header.maxY)
+                XCTAssertGreaterThanOrEqual(side.strip.height, DualDeckLayout.stripHeight.minimum - 0.5)
+            }
+            for path in [\DualDeckLayout.Side.controlsRow, \.titleRow, \.overviewBar, \.numbers, \.video] {
+                XCTAssertEqual(layout.a[keyPath: path].minX, size.width - layout.b[keyPath: path].maxX, accuracy: 0.51)
+                XCTAssertEqual(layout.a[keyPath: path].width, layout.b[keyPath: path].width, accuracy: 0.51)
+            }
+            XCTAssertEqual((layout.a.video.maxX + layout.b.video.minX) / 2, size.width / 2, accuracy: 0.51)
+            XCTAssertEqual(layout.b.strip.maxY, size.height - DualDeckLayout.padding, accuracy: 0.51)
+            // Room for the traffic lights and for the window's buttons.
+            XCTAssertGreaterThan(layout.a.controlsRow.minX, WindowChrome.trafficLightInset)
+        }
+        XCTAssertTrue(DualDeckLayout.isMinimalNarrow(width: DualDeckLayout.minimalMinimumSize.width))
+        XCTAssertFalse(DualDeckLayout.isMinimalNarrow(width: DualDeckLayout.defaultSize.width))
+    }
+
+    func testTheMinimalViewLeavesOutWhatItHasNoRoomForAndGivesItBack() throws {
+        let view = makeShownView()
+        let one = try XCTUnwrap(decks[1]).parts, two = try XCTUnwrap(decks[2]).parts
+        view.setRowShown(true, animated: false)
+        view.viewButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(view.isMinimal)
+        XCTAssertFalse(view.row.isExpanded)
+        for button in [view.rowButton, view.zoomOutButton, view.zoomInButton] { XCTAssertTrue(button.isHidden) }
+        for parts in [one, two] {
+            XCTAssertTrue(parts.rateFader.isHidden)
+            XCTAssertTrue(parts.titleRow.inputButton.isHidden)
+            XCTAssertTrue(parts.controlsRow.lockButton.isHidden)
+            XCTAssertTrue(parts.controlsRow.effectsButton.isHidden)
+            XCTAssertFalse(parts.controlsRow.syncButton.isHidden)
+            parts.controlsRow.layoutSubtreeIfNeeded()
+            XCTAssertEqual(parts.controlsRow.syncButton.shapeRect.width, 32)
+            XCTAssertEqual(parts.controlsRow.syncButton.convert(parts.controlsRow.syncButton.shapeRect, to: parts.controlsRow).maxX,
+                           parts.controlsRow.bounds.width, accuracy: 0.51)
+        }
+        for button in [view.viewButton, view.moreButton, view.mappingButton] {
+            XCTAssertGreaterThan(button.frame.minX, two.controlsRow.frame.maxX)
+            XCTAssertEqual(button.frame.midY, one.controlsRow.frame.midY, accuracy: 0.51)
+        }
+        let numbers = try XCTUnwrap(view.numbers(for: .a))
+        numbers.layoutSubtreeIfNeeded()
+        XCTAssertFalse(numbers.percentLabel.isHidden)
+        XCTAssertLessThanOrEqual(one.titleRow.frame.maxX, numbers.convert(numbers.timeLabel.frame, to: view).minX)
+
+        // The first waveform has the zoom buttons, for both, and the number is the deck picker.
+        XCTAssertTrue(one.waveformStrip.showsZoomButtons)
+        XCTAssertFalse(two.waveformStrip.showsZoomButtons)
+        let seconds = one.waveformStrip.visibleSeconds
+        one.waveformStrip.zoomOutButton.onPress()
+        XCTAssertGreaterThan(one.waveformStrip.visibleSeconds, seconds)
+        XCTAssertEqual(two.waveformStrip.visibleSeconds, one.waveformStrip.visibleSeconds)
+        XCTAssertEqual(view.popUp(for: .b).frame.minX, DualDeckLayout.padding)
+        XCTAssertEqual(view.popUp(for: .b).frame.midY, two.scene.frame.midY, accuracy: 0.51)
+        let frameView = try XCTUnwrap(view.superview)
+        for popUp in [view.popUp(for: .a), view.popUp(for: .b)] {
+            let middle = popUp.convert(NSPoint(x: popUp.bounds.midX, y: popUp.bounds.midY), to: frameView)
+            XCTAssertTrue(frameView.hitTest(frameView.superview.map { frameView.convert(middle, to: $0) } ?? middle) === popUp)
+        }
+        master.setDeckA(nil)
+        nextTurn()
+        XCTAssertTrue(two.waveformStrip.showsZoomButtons, "The only waveform there is")
+        XCTAssertFalse(one.rateFader.isHidden, "In its own window again")
+        XCTAssertFalse(one.titleRow.inputButton.isHidden)
+        XCTAssertNil(one.waveformStrip.onChangeZoom)
+        XCTAssertEqual(view.emptyText(on: .a), "No deck. Choose one for A at the left.")
+        master.setDeckA(1)
+        nextTurn()
+        XCTAssertTrue(one.rateFader.isHidden, "A deck that comes in is minimal too")
+
+        view.viewButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        for parts in [one, two] {
+            XCTAssertFalse(parts.rateFader.isHidden)
+            XCTAssertFalse(parts.statusLine.isHidden)
+            XCTAssertFalse(parts.titleRow.inputButton.isHidden)
+            XCTAssertFalse(parts.controlsRow.lockButton.isHidden)
+            XCTAssertFalse(parts.waveformStrip.showsZoomButtons)
+        }
+        for side in DualDeckWindowView.Side.allCases {
+            XCTAssertEqual(view.numbers(for: side)?.percentLabel.isHidden, true)
+        }
+        XCTAssertFalse(view.rowButton.isHidden)
+        XCTAssertLessThan(view.popUp(for: .a).frame.maxY, DualDeckLayout.top)
+    }
+
+    func testANarrowMinimalViewLeavesOutLoopAndAutoSync() throws {
+        let view = makeShownView()
+        let row = try XCTUnwrap(decks[1]).parts.controlsRow
+        view.viewButton.performClick(nil)
+        XCTAssertFalse(row.loopButton.isHidden)
+        view.window?.setContentSize(DualDeckLayout.minimalMinimumSize)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(row.loopButton.isHidden)
+        XCTAssertTrue(row.syncButton.isHidden)
+        XCTAssertFalse(row.cueButton.isHidden)
+        view.viewButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertFalse(row.loopButton.isHidden, "The full view always has them")
+        XCTAssertFalse(row.syncButton.isHidden)
+    }
+
+    func testOverTheMinimalVideoIsOnlyTheMuteButton() throws {
+        let video = try XCTUnwrap(decks[1]).parts.videoOverlay
+        let view = makeShownView()
+        view.viewButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        video.setHovering(true)
+        XCTAssertTrue(video.audioControlsShown == (fader: false, mute: true, output: false))
+        video.layoutSubtreeIfNeeded()
+        XCTAssertTrue(video.bounds.contains(video.muteButton.frame))
+        view.viewButton.performClick(nil)
+        XCTAssertTrue(video.audioControlsShown == (fader: true, mute: true, output: true))
+        video.setHovering(false)
+
+        // A deck with its own output: the button that says so is not in the minimal view.
+        try XCTUnwrap(decks[1]).player.deckAudioOutput = .systemDefault
+        nextTurn()
+        XCTAssertTrue(video.audioControlsShown == (fader: false, mute: true, output: true))
+        view.viewButton.performClick(nil)
+        nextTurn()
+        XCTAssertTrue(video.audioControlsShown == (fader: false, mute: false, output: false))
+    }
+
+    func testAWebVideoWithoutAWaveformLeavesTheZoomButtonsToTheOtherDeck() throws {
+        let one = try XCTUnwrap(decks[1]), strips = [one.parts.waveformStrip, try XCTUnwrap(decks[2]).parts.waveformStrip]
+        let view = makeShownView()
+        view.viewButton.performClick(nil)
+        XCTAssertEqual(strips.map(\.showsZoomButtons), [true, false])
+
+        let browser = WebBrowserViewModel(captureService: .shared)
+        let tab = browser.selectedTab
+        defer { WebBrowserCaptureService.shared.setStateForTesting(isAvailable: false, pixelBuffer: nil) }
+        XCTAssertTrue(one.player.connectBrowserInput(tab: tab))
+        browser.handleTrackerMessage([
+            "found": true, "mode": "video", "sourceWidth": 1920, "sourceHeight": 1080, "isPlaying": true, "isMuted": false,
+            "volume": tab.volume, "isLooping": tab.isLooping, "playbackRate": 1.0, "currentTime": 30.0, "duration": 1800.0,
+            "isLive": false, "count": 1, "activeIndex": 0, "corsBlocked": false,
+        ], for: tab.id)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertTrue(strips[0].showsWebSpeedPad)
+        XCTAssertEqual(strips.map(\.showsZoomButtons), [false, true])
+
+        one.player.disconnectBrowserInput()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        XCTAssertEqual(strips.map(\.showsZoomButtons), [true, false])
+    }
+
+    func testAButtonThatIsOffInTheHeaderDoesNotMoveTheWindow() throws {
+        let view = makeShownView()
+        let window = try XCTUnwrap(view.window)
+        window.center()
+        view.viewButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        let row = try XCTUnwrap(decks[1]).parts.controlsRow
+        XCTAssertFalse(row.syncButton.isEnabled, "Nothing to sync")
+        func drag(from point: NSPoint, pressing pressed: NSView) throws -> CGFloat {
+            let start = window.frame.origin.x
+            for (type, offset) in [(NSEvent.EventType.leftMouseDown, 0.0), (.leftMouseDragged, 30), (.leftMouseUp, 30)] {
+                let event = try XCTUnwrap(NSEvent.mouseEvent(
+                    with: type, location: NSPoint(x: point.x + offset, y: point.y), modifierFlags: [], timestamp: 0,
+                    windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+                switch type {
+                case .leftMouseDown: pressed.mouseDown(with: event)
+                case .leftMouseDragged: view.mouseDragged(with: event)
+                default: view.mouseUp(with: event)
+                }
+            }
+            return window.frame.origin.x - start
+        }
+        let button = row.syncButton
+        XCTAssertEqual(try drag(from: button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil), pressing: button), 0)
+        XCTAssertEqual(try drag(from: view.convert(NSPoint(x: 90, y: 8), to: nil), pressing: view), 30, accuracy: 7)
+    }
+
+    func testTheMinimalTempoHasItsButtonsUnderIt() throws {
+        let record = BeatGridRecord(analyzer: "Fake", system: "Test", bpm: 120,
+                                    beats: Array(stride(from: 0.0, through: 4.0, by: 0.5)), bars: [0, 2])
+        let player = try XCTUnwrap(decks[3]).player
+        let fader = DeckRateFaderView(player: player, midi: masterMIDI, settings: .shared,
+                                      beatGrid: Just(BeatGrid(record)).eraseToAnyPublisher(), showsTempo: true)
+        nextTurn()
+        for isMirrored in [false, true] {
+            let numbers = DualDeckNumbersView(player: player, rateFader: fader, isMirrored: isMirrored)
+            numbers.isMinimal = true
+            numbers.frame = NSRect(x: 0, y: 0, width: 250, height: 35)
+            let parent = NSView(frame: numbers.frame)
+            parent.addSubview(numbers)
+            numbers.layoutSubtreeIfNeeded()
+            XCTAssertEqual(numbers.percentLabel.stringValue, "+0.0%")
+            XCTAssertGreaterThanOrEqual(numbers.percentLabel.frame.minY, numbers.tempoLabel.frame.midY)
+            XCTAssertEqual(numbers.tempoLabel.frame.minX < numbers.timeLabel.frame.minX, isMirrored)
+            numbers.tempoHoverArea.setHovering(true)
+            numbers.layoutSubtreeIfNeeded()
+            XCTAssertTrue(numbers.percentLabel.isHidden)
+            for button in [numbers.halveTempoButton, numbers.doubleTempoButton] {
+                let shape = button.convert(button.shapeRect, to: numbers)
+                XCTAssertTrue(numbers.bounds.contains(shape))
+                let middle = numbers.convert(NSPoint(x: shape.midX, y: shape.midY), to: parent)
+                XCTAssertTrue(numbers.hitTest(middle) === button)
+            }
+        }
+    }
+
+    func testEachViewKeepsItsHeightAndTheWindowComesBackInIt() throws {
+        let controller = DualDeckWindowController(content: { self.makeView() })
+        controller.showWindow()
+        let window = try XCTUnwrap(controller.openWindow)
+        windows.append(window)
+        let view = try XCTUnwrap(window.contentView as? DualDeckWindowView)
+        window.setFrame(NSRect(x: 100, y: 200, width: 1100, height: 350), display: false)
+        let top = window.frame.maxY
+        view.viewButton.performClick(nil)
+        XCTAssertEqual(window.frame, NSRect(x: 100, y: top - DualDeckLayout.minimalDefaultHeight,
+                                            width: 1100, height: DualDeckLayout.minimalDefaultHeight))
+        XCTAssertEqual(window.minSize, DualDeckLayout.minimalMinimumSize)
+        window.setFrame(NSRect(x: 100, y: top - 180, width: 1100, height: 180), display: false)
+        view.viewButton.performClick(nil)
+        XCTAssertEqual(window.frame, NSRect(x: 100, y: top - 350, width: 1100, height: 350))
+        XCTAssertEqual(window.minSize, DualDeckLayout.minimumSize)
+        view.viewButton.performClick(nil)
+        XCTAssertEqual(window.frame.height, 180)
+        controller.saveState()
+
+        // The next launch.
+        window.close()
+        let next = DualDeckWindowController(content: { self.makeView() })
+        next.showWindow()
+        let reopened = try XCTUnwrap(next.openWindow)
+        windows.append(reopened)
+        XCTAssertEqual(reopened.frame, NSRect(x: 100, y: top - 180, width: 1100, height: 180))
+        XCTAssertEqual((reopened.contentView as? DualDeckWindowView)?.isMinimal, true)
+
+        // A layout sets the view while the window is closed; the view it had keeps its height.
+        reopened.setFrame(NSRect(x: 100, y: top - 160, width: 1100, height: 160), display: false)
+        reopened.close()
+        XCTAssertEqual(DualDeckViewMode.height(minimal: true), 160)
+        DualDeckViewMode.isMinimal = false
+        let full = NSRect(x: 120, y: 220, width: 1180, height: 290)
+        next.applyLayout(frame: full)
+        XCTAssertEqual(reopened.frame, full)
+        XCTAssertEqual((reopened.contentView as? DualDeckWindowView)?.isMinimal, false)
+        XCTAssertEqual(reopened.minSize, DualDeckLayout.minimumSize)
+    }
+
+    func testTheMinimalHeaderMovesTheWindowAndItsWaveformsAreTheirDecks() throws {
+        let view = makeShownView()
+        view.viewButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        let one = try XCTUnwrap(decks[1]).parts, two = try XCTUnwrap(decks[2]).parts
+        XCTAssertTrue(view.isInHeader(NSPoint(x: 90, y: 40)))
+        XCTAssertFalse(view.isInHeader(NSPoint(x: 90, y: 60)))
+        func middle(_ part: NSView) -> NSPoint { NSPoint(x: part.frame.midX, y: part.frame.midY) }
+        XCTAssertEqual(view.side(at: middle(one.scene)), .a)
+        XCTAssertEqual(view.side(at: middle(two.scene)), .b)
+        XCTAssertEqual(view.side(at: middle(one.controlsRow)), .a)
+        XCTAssertEqual(view.side(at: middle(two.controlsRow)), .b)
+        let close = try XCTUnwrap(view.window?.standardWindowButton(.closeButton))
+        func closeY() -> CGFloat { view.convert(close.convert(close.bounds, to: nil), from: nil).midY }
+        XCTAssertEqual(closeY(), DualDeckLayout.minimalHeaderHeight / 2, accuracy: 0.51)
+        view.viewButton.performClick(nil)
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(closeY(), try XCTUnwrap(close.superview).bounds.height / 2, accuracy: 0.51)
     }
 
     // MARK: Input mapping

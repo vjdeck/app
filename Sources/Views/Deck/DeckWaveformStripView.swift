@@ -19,10 +19,16 @@ final class DeckWaveformStripView: NSView {
     private(set) var waveform: WaveformData?
     /// Seconds of audio the strip spans at 1×.
     private(set) var visibleSeconds: Double
-    /// Off in the Dual Deck window, whose header zooms both decks.
+    /// Off in the Dual Deck window, whose header zooms both decks. In its minimal view one deck has
+    /// them, for both (`onChangeZoom`).
     var showsZoomButtons = true {
         didSet { if showsZoomButtons != oldValue { reconcile() } }
     }
+    /// What the zoom buttons do instead of zooming this waveform alone.
+    var onChangeZoom: ((_ steps: Int) -> Void)?
+    /// The speed controls came or went; the zoom buttons are not there with them.
+    var onSpeedPadChange: () -> Void = {}
+    private var wasSpeedPadShown = false
     /// How far the middle is from the strip's own: in the Dual Deck window it is the window's, where
     /// the deck's number takes room before the strip.
     var middleOffset: CGFloat = 0 {
@@ -78,8 +84,8 @@ final class DeckWaveformStripView: NSView {
         zoomLabel.font = .monospacedSystemFont(ofSize: 10, weight: .semibold)
         zoomLabel.textColor = .white.withAlphaComponent(0.5)
         zoomLabel.alphaValue = 0
-        zoomOutButton.onPress = { [weak self] in self?.changeZoom(steps: 1) }
-        zoomInButton.onPress = { [weak self] in self?.changeZoom(steps: -1) }
+        zoomOutButton.onPress = { [weak self] in self?.pressZoom(steps: 1) }
+        zoomInButton.onPress = { [weak self] in self?.pressZoom(steps: -1) }
 
         hint.setContent(DeckHintColumnsView(columns: [
             DeckHintColumnsView.column([
@@ -209,6 +215,10 @@ final class DeckWaveformStripView: NSView {
         zoomLabel.isHidden = !zoomShown
         zoomOutButton.isHidden = !zoomShown || !showsZoomButtons
         zoomInButton.isHidden = !zoomShown || !showsZoomButtons
+        if padShown != wasSpeedPadShown {
+            wasSpeedPadShown = padShown
+            onSpeedPadChange()
+        }
     }
 
     // MARK: Layout
@@ -255,6 +265,10 @@ final class DeckWaveformStripView: NSView {
                               colorStyle: AppSettings.shared.waveformColorStyle,
                               playheadFraction: Self.playheadFraction, playheadOffset: playheadOffset)
         }
+    }
+
+    private func pressZoom(steps: Int) {
+        if let onChangeZoom { onChangeZoom(steps) } else { changeZoom(steps: steps) }
     }
 
     /// Positive steps show more seconds.
