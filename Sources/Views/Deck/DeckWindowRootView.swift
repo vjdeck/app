@@ -105,7 +105,12 @@ final class DeckWindowRootView: DeckModelView {
                 deck.waveform.stepBeatGridTempo(doubling: doubling)
             }
         }
-        controlsRow.onToggleHotCues = { [weak self] in self?.toggleHotCues() }
+        controlsRow.onToggleHotCues = { [weak self] in
+            guard let self else { return }
+            self.setHotCuesShown(!self.isHotCueExpanded)
+            // The window may have no room to grow, which would save it.
+            AppDelegate.deckStateRecorder.setNeedsSave()
+        }
         controlsRow.onShowEffects = { [weak self] in self?.titleRow.actions.showEffects() }
         resizer.onRevealHeightChange = { [weak self] height in
             guard let self else { return }
@@ -191,11 +196,12 @@ final class DeckWindowRootView: DeckModelView {
         if preflightStarted, importModel.isPresented { importModel.isPresented = false }
     }
 
-    private func toggleHotCues() {
-        isHotCueExpanded.toggle()
+    /// Unfolds or folds the hot cue row: the window grows or shrinks by it.
+    func setHotCuesShown(_ shown: Bool, animated: Bool = true) {
+        isHotCueExpanded = shown
         controlsRow.isHotCueExpanded = isHotCueExpanded
         hotCueReveal.isExpanded = isHotCueExpanded
-        resizer.setExpanded(isHotCueExpanded)
+        resizer.setExpanded(isHotCueExpanded, animated: animated)
         updateHotCueReveal()
         // Folding the row lets go of SHIFT, which only the row shows.
         if !isHotCueExpanded { deck.midi.setLocalHotCueShiftHeld(false) }

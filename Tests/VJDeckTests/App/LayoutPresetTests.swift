@@ -41,7 +41,7 @@ final class LayoutPresetTests: XCTestCase {
     }
 
     private let layout = WindowLayout(
-        decks: [.init(number: 1, frame: NSRect(x: 10, y: 20, width: 578, height: 132)),
+        decks: [.init(number: 1, frame: NSRect(x: 10, y: 20, width: 578, height: 132), showsHotCues: true),
                 .init(number: 3, frame: NSRect(x: 600, y: 20, width: 600, height: 200))],
         miniDecks: [.init(number: 103, frame: NSRect(x: 5, y: 6, width: 220, height: 170))],
         playlist: NSRect(x: 1, y: 2, width: 560, height: 500),
@@ -164,6 +164,8 @@ final class LayoutPresetTests: XCTestCase {
         }
         layout.isDualDeckMinimal = true
         json["isDualDeckMinimal"] = true
+        layout.showsDualDeckRow = true
+        json["showsDualDeckRow"] = true
         let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(layout))
         XCTAssertEqual(encoded as? NSDictionary, json as NSDictionary)
         let data = try JSONSerialization.data(withJSONObject: json)
@@ -172,6 +174,28 @@ final class LayoutPresetTests: XCTestCase {
         // A layout saved before a window existed leaves it closed.
         let older = try JSONDecoder().decode(WindowLayout.self, from: Data(#"{"decks":[],"miniDecks":[]}"#.utf8))
         XCTAssertEqual(older, WindowLayout())
+    }
+
+    func testDecksSavedForLaunchComeBackWithTheirNumbersAndHotCues() {
+        let frames: [[Double]] = [[1, 2, 600, 200], [3, 4, 700, 300], [5, 6, 800, 400]]
+        let rects = [NSRect(x: 1, y: 2, width: 600, height: 200), NSRect(x: 3, y: 4, width: 700, height: 300),
+                     NSRect(x: 5, y: 6, width: 800, height: 400)]
+        let decks = WindowLayout.Deck.saved(frames: frames, numbers: [2, 0, 4], hotCuesShown: [false, true, false])
+        XCTAssertEqual(decks.map(\.frame), rects)
+        XCTAssertEqual(decks.map(\.number), [2, nil, 4])
+        XCTAssertEqual(decks.map(\.showsHotCues), [false, true, false])
+
+        // From 2.0.5, or left over from other decks: folded.
+        for shown in [[], [true], [true, true, true, true]] {
+            let older = WindowLayout.Deck.saved(frames: frames, numbers: [], hotCuesShown: shown)
+            XCTAssertEqual(older.map(\.frame), rects)
+            XCTAssertEqual(older.map(\.number), [nil, nil, nil])
+            XCTAssertEqual(older.map(\.showsHotCues), [false, false, false])
+        }
+        // A frame that cannot be read takes only its own deck with it.
+        let broken = WindowLayout.Deck.saved(frames: [[1], frames[1]], numbers: [1, 3], hotCuesShown: [false, true])
+        XCTAssertEqual(broken, [.init(number: 3, frame: rects[1], showsHotCues: true)])
+        XCTAssertTrue(WindowLayout.Deck.saved(frames: [], numbers: [], hotCuesShown: []).isEmpty)
     }
 
     // MARK: - Mappings

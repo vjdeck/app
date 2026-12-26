@@ -21,7 +21,10 @@ enum WindowLayouts {
             webBrowser: WebBrowserWindowController.shared.layoutFrame
         )
         for window in ToolWindow.all { layout[keyPath: window.layoutFrame] = window.loaded?.layoutFrame }
-        if layout.dualDeck != nil { layout.isDualDeckMinimal = DualDeckViewMode.isMinimal }
+        if layout.dualDeck != nil {
+            layout.isDualDeckMinimal = DualDeckViewMode.isMinimal
+            layout.showsDualDeckRow = DualDeckViewMode.showsRow
+        }
         layout.dashboards = DashboardWindows.shared.layout
         return layout
     }
@@ -163,6 +166,7 @@ enum WindowLayouts {
         if layout.webBrowser == nil { browser.applyLayout(frame: nil) }
         // It is closed, and opens in the view it is to have.
         if layout.dualDeck != nil { DualDeckViewMode.isMinimal = layout.isDualDeckMinimal ?? false }
+        if let showsRow = layout.showsDualDeckRow { DualDeckViewMode.showsRow = showsRow }
         for window in ToolWindow.all {
             if let frame = layout[keyPath: window.layoutFrame] {
                 window.controller.applyLayout(frame: frame)

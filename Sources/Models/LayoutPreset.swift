@@ -7,7 +7,10 @@ struct WindowLayout: Codable, Equatable {
     struct Deck: Codable, Equatable {
         /// Nil for a deck saved for launch, which reopens under the lowest free number.
         var number: Int?
+        /// A deck's is without its hot cues, unfolded or not.
         var frame: NSRect
+        /// Whether a deck's hot cues are unfolded. Nil for the others, and in layouts from before they kept it.
+        var showsHotCues: Bool?
     }
 
     /// Decks in number order. They reopen as new, empty decks under the same numbers.
@@ -29,6 +32,9 @@ struct WindowLayout: Codable, Equatable {
     var dualDeck: NSRect?
     /// Whether that is its minimal view's frame. Nil without the window, and in layouts from before it had that view.
     var isDualDeckMinimal: Bool?
+    /// Whether its full view has the hot cues and the crossfader unfolded, which its frame is without.
+    /// Nil without the window, and in layouts from before they kept it.
+    var showsDualDeckRow: Bool?
     /// The Dashboard's windows, the one used last at the end. Nil without any.
     var dashboards: [Deck]?
     /// Only read, in layouts from before the Dashboard had profiles (#334): its one window.
@@ -41,6 +47,19 @@ struct WindowLayout: Codable, Equatable {
     var isEmpty: Bool {
         // The Effects tab alone is not a window.
         self == WindowLayout(effectsTab: effectsTab)
+    }
+}
+
+extension WindowLayout.Deck {
+    /// The decks saved for launch, whose frames, numbers and unfolded hot cues are lists of their own. One
+    /// that does not have an entry for each frame, as from before the app saved it, says nothing.
+    static func saved(frames: [[Double]], numbers: [Int], hotCuesShown: [Bool]) -> [WindowLayout.Deck] {
+        frames.enumerated().compactMap { index, values in
+            guard let frame = SavedWindowFrame.decode(values) else { return nil }
+            let number = numbers.count == frames.count ? numbers[index] : 0
+            return WindowLayout.Deck(number: number > 0 ? number : nil, frame: frame,
+                                     showsHotCues: hotCuesShown.count == frames.count && hotCuesShown[index])
+        }
     }
 }
 
